@@ -347,6 +347,25 @@ def _init_data_db() -> None:
     # (avoids a second temp B-tree on top of the one above).
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dc_date_ora_inv ON corrente_dc(date, ora, inverter_id, value)")
 
+    # Corrente DC Stringhe — fine-grained per-string measurements (864 strings, 36 inverters)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS corrente_dc_stringhe (
+            date TEXT NOT NULL,
+            ora TEXT NOT NULL,
+            timestamp_fetch TEXT,
+            inverter_id TEXT NOT NULL,
+            mppt_number INTEGER NOT NULL,
+            input_number INTEGER NOT NULL,
+            input_letter TEXT NOT NULL,
+            string_code TEXT NOT NULL,
+            is_reserve INTEGER NOT NULL DEFAULT 0,
+            value REAL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dc_str_date_inv ON corrente_dc_stringhe(date, inverter_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dc_str_date_str ON corrente_dc_stringhe(date, string_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dc_str_date_ora_inv ON corrente_dc_stringhe(date, ora, inverter_id)")
+
     # Tracker Status — real-time snapshot of the tracker field
     conn.execute("""
         CREATE TABLE IF NOT EXISTS tracker_status (
@@ -610,6 +629,258 @@ def _save_corrente_dc(df: pd.DataFrame, date_str: str) -> None:
         pass
 
     logger.info(f"[DB] Normalized {len(df)} wide rows -> {len(result)} DC readings")
+
+
+def save_corrente_dc_stringhe(df: pd.DataFrame, date_str: str = None) -> None:
+    """
+    Ingest the wide Corrente DC Stringhe DataFrame (from Highcharts export),
+    merge with configurazione_mppt_string metadata, and save to SQLite.
+    """
+    if df is None or df.empty:
+        logger.warning("[DB] Empty DataFrame for Corrente DC Stringhe — skipping.")
+        return
+
+    if date_str is None:
+        date_str = datetime.now().strftime("%Y-%m-%d")
+
+    from db.mppt_string_mapper import load_mapping
+    col_map, _, _ = load_mapping()
+
+    meta_df = pd.DataFrame(list(col_map.values()))
+    matched_cols = [c for c in df.columns if c in col_map]
+    if not matched_cols:
+        logger.warning("[DB] No matched string columns in DataFrame — skipping.")
+        return
+
+    time_col = "DateTime" if "DateTime" in df.columns else df.columns[0]
+    melted = df.melt(id_vars=[time_col], value_vars=matched_cols, var_name="vcom_col", value_name="value")
+    merged = melted.merge(meta_df, on="vcom_col", how="left")
+
+    # Clean numeric values
+    if merged["value"].dtype == object:
+        merged["value"] = pd.to_numeric(
+            merged["value"].astype(str).str.replace(".", "", regex=False).str.replace(",", ".", regex=False),
+            errors="coerce"
+        )
+
+    # Format time and date
+    merged["date"] = merged[time_col].astype(str).str.slice(0, 10)
+    merged["ora"] = merged[time_col].astype(str).str.slice(11, 16)
+    merged["timestamp_fetch"] = datetime.now().strftime("%H:%M:%S")
+
+    if merged["date"].empty or not merged["date"].iloc[0]:
+        merged["date"] = date_str
+
+    records = merged[[
+        "date", "ora", "timestamp_fetch", "inverter_id", "mppt", "input_number",
+        "input_letter", "string_code", "is_reserve", "value"
+    ]].values.tolist()
+
+    conn = get_data_conn()
+    with conn:
+        conn.execute("DELETE FROM corrente_dc_stringhe WHERE date = ?", (date_str,))
+        CHUNK = 5000
+        for start in range(0, len(records), CHUNK):
+            chunk = records[start:start + CHUNK]
+            conn.executemany("""
+                INSERT INTO corrente_dc_stringhe
+                (date, ora, timestamp_fetch, inverter_id, mppt_number, input_number, input_letter, string_code, is_reserve, value)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, chunk)
+
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception:
+        pass
+
+    logger.info(f"[DB] Saved {len(records)} string readings -> corrente_dc_stringhe (date={date_str})")
+
+
+def get_latest_string_telemetry(date_str: str = None) -> dict:
+    """
+    Fetch the latest string current readings, inverter averages, and observation status.
+    Returns: {
+        'latest_ora': '11:40',
+        'inverters': { 'TX1-01': [ ...24 strings... ], ... },
+        'under_observation_strings': [ ... ],
+        'total_active_strings': 808,
+        'total_reserve_strings': 56
+    }
+    """
+    if date_str is None:
+        date_str = datetime.now().strftime("%Y-%m-%d")
+
+    conn = get_data_conn()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+
+    # Find the latest ora with active string production
+    cur.execute("""
+        SELECT ora FROM corrente_dc_stringhe
+        WHERE date = ? AND value > 0
+        ORDER BY ora DESC LIMIT 1
+    """, (date_str,))
+    row = cur.fetchone()
+    if not row:
+        # Fallback to the latest record even if values are zero
+        cur.execute("""
+            SELECT ora FROM corrente_dc_stringhe
+            WHERE date = ?
+            ORDER BY ora DESC LIMIT 1
+        """, (date_str,))
+        row = cur.fetchone()
+
+    latest_ora = row["ora"] if row else ""
+    if not latest_ora:
+        return {
+            "latest_ora": "",
+            "inverters": {},
+            "under_observation_strings": [],
+            "total_active_strings": 0,
+            "online_active_strings": 0,
+            "offline_strings": 0,
+            "total_reserve_strings": 0
+        }
+
+    # Fetch all strings for that ora
+    cur.execute("""
+        SELECT inverter_id, mppt_number, input_number, input_letter, string_code, is_reserve, value
+        FROM corrente_dc_stringhe
+        WHERE date = ? AND ora = ?
+        ORDER BY inverter_id, mppt_number, input_number
+    """, (date_str, latest_ora))
+    all_rows = [dict(r) for r in cur.fetchall()]
+
+    # Group by inverter to calculate per-inverter string averages
+    inv_groups = {}
+    for r in all_rows:
+        inv_id = r["inverter_id"]
+        inv_groups.setdefault(inv_id, []).append(r)
+
+    inverters_out = {}
+    under_observation = []
+    online_active_strings = 0
+    offline_strings = 0
+
+    for inv_id, strings in inv_groups.items():
+        # Active, producing strings for average
+        prod_vals = [s["value"] for s in strings if not s["is_reserve"] and s["value"] is not None and s["value"] > 0.5]
+        inv_avg = sum(prod_vals) / len(prod_vals) if prod_vals else 0.0
+
+        inv_strings_list = []
+        for s in strings:
+            is_res = bool(s["is_reserve"])
+            raw_v = s["value"]
+
+            if is_res:
+                val = round(float(raw_v), 2) if raw_v is not None else 0.0
+                ratio = round(val / inv_avg, 3) if inv_avg > 0 else 1.0
+                status = "reserve"
+                diag = "Ingresso di riserva non cablato"
+            elif raw_v is None:
+                val = None
+                ratio = None
+                status = "offline"
+                diag = "Inverter offline / nessun dato telemetrico VCOM"
+                offline_strings += 1
+            else:
+                online_active_strings += 1
+                val = round(float(raw_v), 2)
+                ratio = round(val / inv_avg, 3) if inv_avg > 0 else 1.0
+                if inv_avg > 2.0 and val < 0.2:
+                    status = "disconnected"
+                    diag = f"Stringa scollegata o fusibile aperto (0.0A vs media {inv_avg:.1f}A)"
+                elif inv_avg > 2.0 and ratio < 0.75:
+                    status = "under_observation"
+                    drop_pct = round((1.0 - ratio) * 100)
+                    diag = f"Corrente bassa: {val:.1f}A vs media inverter {inv_avg:.1f}A (-{drop_pct}%)"
+                else:
+                    status = "normal"
+                    diag = f"Produzione ottimale ({val:.1f}A)"
+
+            item = {
+                "inverter_id": inv_id,
+                "position": (s["mppt_number"] - 1) * 2 + s["input_number"],
+                "mppt": s["mppt_number"],
+                "input_letter": s["input_letter"],
+                "input_number": s["input_number"],
+                "string_code": s["string_code"],
+                "is_reserve": is_res,
+                "current": val,
+                "inverter_avg": round(inv_avg, 2),
+                "ratio": ratio,
+                "status": status,
+                "diagnosis": diag
+            }
+            inv_strings_list.append(item)
+
+            if status in ("under_observation", "disconnected"):
+                under_observation.append({
+                    "string_id": f"{inv_id}-STR{item['position']:02d}",
+                    "string_code": s["string_code"],
+                    "inverter_id": inv_id,
+                    "mppt": s["mppt_number"],
+                    "input_letter": s["input_letter"],
+                    "current": val,
+                    "inv_avg": round(inv_avg, 2),
+                    "ratio": ratio,
+                    "severity": "critical" if status == "disconnected" else "warning",
+                    "reason": diag
+                })
+
+        inverters_out[inv_id] = inv_strings_list
+
+    # Sort under observation by severity and ratio
+    under_observation.sort(key=lambda x: (0 if x["severity"] == "critical" else 1, x["ratio"]))
+
+    return {
+        "latest_ora": latest_ora,
+        "inverters": inverters_out,
+        "under_observation_strings": under_observation,
+        "total_active_strings": 808,
+        "online_active_strings": online_active_strings,
+        "offline_strings": offline_strings,
+        "total_reserve_strings": 56
+    }
+
+
+def get_inverter_strings_detail(inverter_id: str, date_str: str = None) -> dict:
+    """Get the 12 MPPT channels and 24 string inputs detail for an inverter modal."""
+    from db.mppt_string_mapper import normalize_inverter_id
+    std_inv = normalize_inverter_id(inverter_id)
+    telemetry = get_latest_string_telemetry(date_str)
+    strings = telemetry["inverters"].get(std_inv, [])
+
+    # Group by MPPT
+    mppts = []
+    for m in range(1, 13):
+        mppt_strings = [s for s in strings if s["mppt"] == m]
+        str_a = next((s for s in mppt_strings if s["input_letter"] == "A"), None)
+        str_b = next((s for s in mppt_strings if s["input_letter"] == "B"), None)
+        non_res_vals = [
+            s["current"] for s in mppt_strings
+            if not s.get("is_reserve") and s.get("current") is not None
+        ]
+        if non_res_vals:
+            total_curr = round(sum(non_res_vals), 2)
+        elif any(not s.get("is_reserve") and s.get("status") == "offline" for s in mppt_strings):
+            total_curr = None
+        else:
+            total_curr = 0.0
+        mppts.append({
+            "mppt": m,
+            "total_current": total_curr,
+            "string_a": str_a,
+            "string_b": str_b
+        })
+
+    return {
+        "inverter_id": std_inv,
+        "latest_ora": telemetry["latest_ora"],
+        "strings_count": len(strings),
+        "strings": strings,
+        "mppts": mppts
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1243,19 +1514,34 @@ def get_metric_history(metric_name: str, date_start: str, date_end: str, inverte
             
             if df.empty: return {"timestamps": [], "series": []}
             
+            # Filter columns to expected metric family first (prevents mixed legacy columns)
+            expected_prefix_map = {
+                "temperatura": "Temperatura",
+                "potenza_ac": "Potenza AC",
+                "resistenza_isolamento": "Resistenza",
+                "irraggiamento": "Irraggiamento",
+                "potenza_attiva": "Potenza attiva",
+            }
+            req_prefix = expected_prefix_map.get(table_name)
+            exclude_cols = {"_date", "Ora", "Timestamp Fetch", "Data"}
+            valid_metric_cols = [
+                c for c in df.columns
+                if c not in exclude_cols and (not req_prefix or req_prefix.lower() in c.lower())
+            ]
+
             # Filter columns by inverter_ids if provided
             cols_to_keep = []
             if inverter_ids and any(i.strip() for i in inverter_ids if i):
                 for inv in inverter_ids:
                     if not inv or not inv.strip(): continue
                     # Match column like "Potenza AC (INV TX1-01) [W]"
-                    match = [c for c in df.columns if f"({inv})" in c or f"INV {inv}" in c]
+                    match = [c for c in valid_metric_cols if f"({inv})" in c or f"INV {inv}" in c]
                     cols_to_keep.extend(match)
-                
+
                 if not cols_to_keep:
-                    cols_to_keep = [c for c in df.columns if c not in ["_date", "Ora", "Timestamp Fetch"]]
+                    cols_to_keep = valid_metric_cols
             else:
-                cols_to_keep = [c for c in df.columns if c not in ["_date", "Ora", "Timestamp Fetch"]]
+                cols_to_keep = valid_metric_cols
             
             # Construct timestamps
             if has_ora:
@@ -1338,37 +1624,62 @@ def get_daily_sensor_history(date_str: str) -> dict:
     except Exception as e:
         logger.error(f"Error fetching daily sensor history: {e}")
         return {}
+_NCU_TCU_TO_TRACKER = None
+
+def _get_ncu_tcu_tracker_map():
+    global _NCU_TCU_TO_TRACKER
+    if _NCU_TCU_TO_TRACKER is None:
+        try:
+            layout_file = ROOT / "db" / "plant_layout_surveyed.json"
+            if layout_file.exists():
+                with open(layout_file, "r", encoding="utf-8") as f:
+                    ldata = json.load(f)
+                    m = {}
+                    for t in ldata.get("trackers", []):
+                        try:
+                            ncu = int(t.get("ncu"))
+                            tcu = int(t.get("tcu"))
+                            m[(ncu, tcu)] = int(t.get("n"))
+                        except (TypeError, ValueError):
+                            pass
+                    _NCU_TCU_TO_TRACKER = m
+        except Exception as e:
+            logger.warning(f"Could not load plant_layout_surveyed for tracker mapping: {e}")
+            _NCU_TCU_TO_TRACKER = {}
+    return _NCU_TCU_TO_TRACKER or {}
+
 def resolve_tracker_id(ncu, tcu) -> int:
-    """Map NCU/TCU local numbers to a global 1-370 tracker index."""
+    """Map NCU/TCU local numbers to physical plant tracker number (1-370)."""
     try:
         # Extract numeric part of NCU (e.g. "NCU 01" or "NCU_01" -> 1)
         if isinstance(ncu, str):
             match = re.search(r'(\d+)', ncu)
             ncu_num = int(match.group(1)) if match else 0
         else:
-            ncu_num = int(ncu)
+            ncu_num = int(ncu or 0)
             
         # Extract numeric part of TCU (e.g. "TCU 01" -> 1)
         if isinstance(tcu, str):
             match = re.search(r'(\d+)', tcu)
             tcu_num = int(match.group(1)) if match else 0
         else:
-            tcu_num = int(tcu)
+            tcu_num = int(tcu or 0)
         
         if ncu_num == 0 or tcu_num == 0:
             return 0
 
-        # Logic:
-        # NCU 1: 1-121
-        # NCU 2: 122-243 (121 + 122)
-        # NCU 3: 244-370 (243 + 127)
+        tmap = _get_ncu_tcu_tracker_map()
+        if tmap and (ncu_num, tcu_num) in tmap:
+            return tmap[(ncu_num, tcu_num)]
+
+        # Fallback if map unavailable
         if ncu_num == 1:
             return tcu_num
         elif ncu_num == 2:
-            return 121 + tcu_num
+            return 123 + tcu_num
         elif ncu_num == 3:
-            return 121 + 122 + tcu_num
-        return 0 # Unknown mapping
+            return 246 + tcu_num
+        return 0
     except Exception:
         return 0
 

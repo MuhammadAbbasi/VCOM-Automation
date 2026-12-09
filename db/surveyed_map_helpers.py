@@ -137,9 +137,19 @@ def _anomaly_targets(anom: dict, layout: dict) -> dict:
     """Which map elements an anomaly refers to.
 
     The watchdog names the inverter in the anomaly id or message, and MPPT
-    alarms carry the MPPT number in the message. Anything that names neither is
-    plant-wide and is shown in the list rather than painted on one element.
+    alarms carry the MPPT number in the message. Substation-level offline
+    alarms map to the 12 inverters of that TX cabin. Anything that names
+    neither is plant-wide and is shown in the list rather than painted on
+    one element.
     """
+    aid = str(anom.get("id", ""))
+    sub_blob = f"{aid} {anom.get('inverter', '')} {anom.get('type', '')}"
+    m_sub = re.search(r"SUB_OFFLINE_(TX\d+)|\bCABINA\s+(TX\d+)\b", sub_blob, re.I)
+    if m_sub:
+        tx = (m_sub.group(1) or m_sub.group(2)).upper()
+        tx_invs = [x["id"] for x in layout.get("inverters", []) if x.get("tx") == tx]
+        return {"scope": "tx", "tx": tx, "inverters": tx_invs, "mppts": [], "trackers": []}
+
     blob = " ".join(str(anom.get(k, "")) for k in ("id", "type", "message"))
     inv = _inv_id(blob)
     if not inv:
@@ -343,7 +353,10 @@ def get_surveyed_state(target_date: str = None) -> dict:
         trackers[t["id"]] = {"status": status, "reason": reason, "alarm": raw_alarm,
                              "mode": d.get("mode"), "target_angle": tgt,
                              "actual_angle": act, "deviation": dev,
-                             "last_update": d.get("last_update")}
+                             "last_update": d.get("last_update"),
+                             "ncu_id": f"NCU {t['ncu']:02d}",
+                             "tcu_id": f"TCU {int(t['tcu']):02d}" if str(t.get("tcu", "")).isdigit() else f"TCU {t.get('tcu')}",
+                             "tracker_no": str(t.get("tracker_no") or t["id"].split()[-1])}
         if reason:
             problems.append({"key": "TRACKER", "type": "TRACKER",
                              "severity": status, "scope": "tracker",
@@ -351,8 +364,10 @@ def get_surveyed_state(target_date: str = None) -> dict:
                              "inverters": [], "mppts": [], "trackers": [t["id"]]})
 
     # ---- the watchdog's own anomalies, routed to the element they name
-    for a in anomalies:
-        tgt = _anomaly_targets(a, layout)
+    anom_targets = [(a, _anomaly_targets(a, layout)) for a in anomalies]
+    offline_tx_set = {tgt["tx"] for _, tgt in anom_targets if tgt.get("scope") == "tx"}
+
+    for a, tgt in anom_targets:
         sev = (a.get("severity") or "yellow").lower()
         for iid in tgt["inverters"]:
             if iid in inverters:
@@ -361,9 +376,24 @@ def get_surveyed_state(target_date: str = None) -> dict:
             cur = mppts.get(mid) or {"status": "grey"}
             cur["status"] = _worse(cur.get("status", "grey"), sev)
             mppts[mid] = cur
+
+        # Suppress redundant per-inverter grey COMUNICAZIONE PERSA items when the entire TX cabin alarm is active
+        if (
+            a.get("type") == "COMUNICAZIONE PERSA"
+            and sev == "grey"
+            and tgt["inverters"]
+            and any(iid.startswith(tx + "-") for tx in offline_tx_set for iid in tgt["inverters"])
+        ):
+            continue
+
+        if tgt.get("scope") == "tx":
+            elem = tgt["tx"]
+        else:
+            elem = (tgt["mppts"] or tgt["inverters"] or ["IMPIANTO"])[0]
+
         problems.append({"key": a.get("type") or "ANOMALIA", "type": a.get("type"),
                          "severity": sev, "scope": tgt["scope"],
-                         "element": (tgt["mppts"] or tgt["inverters"] or ["IMPIANTO"])[0],
+                         "element": elem,
                          "message": a.get("message"), "id": a.get("id"),
                          "inverters": tgt["inverters"], "mppts": tgt["mppts"],
                          "trackers": []})
@@ -379,23 +409,143 @@ def get_surveyed_state(target_date: str = None) -> dict:
         mppts.setdefault(m["id"], {"status": inverters.get(m["inverter"], {})
                                    .get("status", "grey"), "own": "grey"})
 
-    # ---- strings inherit their MPPT; that is the finest the meters go
+    # ---- strings enriched with real measured DC current from corrente_dc_stringhe
+    str_telem = None
+    try:
+        from db.db_manager import get_latest_string_telemetry
+        str_telem = get_latest_string_telemetry(day)
+    except Exception as e:
+        logger.warning(f"[SURVEYED-MAP] Could not query string telemetry: {e}")
+
+    # Build per-(inverter, mppt) lookup of real measured physical strings
+    inv_mppt_str_lookup = {}
+    if str_telem and str_telem.get("inverters"):
+        for inv_std, s_items in str_telem["inverters"].items():
+            for s_it in s_items:
+                if not s_it.get("is_reserve"):
+                    k = (inv_std, s_it["mppt"])
+                    inv_mppt_str_lookup.setdefault(k, []).append(s_it)
+
+    # Group layout strings by (inverter, mppt) so we can map 1-to-1 to physical inputs
+    layout_mppt_groups = {}
+    for s in layout.get("strings", []):
+        inv_std = _inv_id(s["inverter"]).replace("-INV", "-")
+        m_num = 1
+        m_match = re.search(r'MPPT(\d+)', s.get("mppt", ""))
+        if m_match:
+            m_num = int(m_match.group(1))
+        layout_mppt_groups.setdefault((inv_std, m_num), []).append(s)
+
+    # Sort strings in each group by layout string ID (matching physical input order 1..2)
+    string_to_physical = {}
+    for k, s_list in layout_mppt_groups.items():
+        s_list_sorted = sorted(s_list, key=lambda x: x["id"])
+        phys_list = inv_mppt_str_lookup.get(k, [])
+        for idx, s_obj in enumerate(s_list_sorted):
+            if idx < len(phys_list):
+                string_to_physical[s_obj["id"]] = phys_list[idx]
+
     strings = {}
     for s in layout.get("strings", []):
         m = mppts.get(s["mppt"], {})
-        # If fleet-wide DC dip, use the MPPT's own performance ratio rather than blanket yellow
-        dc = m.get("own") if is_fleet_wide_dc else m.get("status", "grey")
-        if not dc or dc == "grey":
-            dc = m.get("status", "grey")
-        note = m.get("note")
-        if m.get("single_string_loss"):
-            note = "una delle due stringhe di questo MPPT risulta persa"
-        strings[s["id"]] = {"status": dc,
-                            "per_string_a": m.get("per_string_a"),
-                            "basis_a": m.get("basis_a"),
-                            "mppt": s["mppt"], "ratio": m.get("ratio"),
-                            "mppt_a": m.get("v"), "mppt_exp_a": m.get("exp"),
-                            "mppt_strings": m.get("strings"), "note": note}
+        phys = string_to_physical.get(s["id"])
+        inv_offline = bool(inverters.get(s["inverter"], {}).get("comms_lost"))
+
+        if inv_offline or (phys and phys.get("status") == "offline"):
+            strings[s["id"]] = {
+                "status": "grey",
+                "string_code": phys.get("string_code") if phys else None,
+                "input_letter": phys.get("input_letter") if phys else None,
+                "input_number": phys.get("input_number") if phys else None,
+                "per_string_a": None,
+                "inverter_avg_a": None,
+                "ratio": None,
+                "basis_a": None,
+                "mppt": s["mppt"],
+                "mppt_a": None,
+                "mppt_exp_a": m.get("exp"),
+                "mppt_strings": m.get("strings"),
+                "note": f"Cabina {s.get('tx', '')} / Inverter {s['inverter']} OFFLINE — nessun dato telemetrico"
+            }
+        elif phys and phys.get("current") is not None and str_telem and str_telem.get("latest_ora"):
+            # Real measured physical string reading is present!
+            val = phys["current"]
+            inv_avg = phys.get("inverter_avg") or 0.0
+            ratio_val = phys.get("ratio") or 1.0
+            st_raw = phys.get("status", "normal")
+            
+            if st_raw == "disconnected":
+                dc = "red"
+                note = phys.get("diagnosis") or "Stringa scollegata o circuito aperto (0 A)"
+            elif st_raw == "under_observation":
+                dc = "yellow"
+                note = phys.get("diagnosis") or f"Corrente bassa ({val:.1f} A vs media {inv_avg:.1f} A)"
+            else:
+                dc = "green"
+                note = phys.get("diagnosis") or f"Produzione ottimale ({val:.1f} A)"
+
+            strings[s["id"]] = {
+                "status": dc,
+                "string_code": phys.get("string_code"),
+                "input_letter": phys.get("input_letter"),
+                "input_number": phys.get("input_number"),
+                "per_string_a": val,
+                "inverter_avg_a": inv_avg,
+                "ratio": round(ratio_val * 100),
+                "basis_a": inv_avg,
+                "mppt": s["mppt"],
+                "mppt_a": m.get("v"),
+                "mppt_exp_a": m.get("exp"),
+                "mppt_strings": m.get("strings"),
+                "note": note
+            }
+        else:
+            # Fallback to MPPT aggregate inheritance when string telemetry not yet received
+            dc = m.get("own") if is_fleet_wide_dc else m.get("status", "grey")
+            if not dc or dc == "grey":
+                dc = m.get("status", "grey")
+            note = m.get("note")
+            if m.get("single_string_loss"):
+                note = "una delle due stringhe di questo MPPT risulta persa"
+            strings[s["id"]] = {
+                "status": dc,
+                "string_code": None,
+                "input_letter": None,
+                "input_number": None,
+                "per_string_a": m.get("per_string_a"),
+                "inverter_avg_a": None,
+                "basis_a": m.get("basis_a"),
+                "mppt": s["mppt"],
+                "ratio": m.get("ratio"),
+                "mppt_a": m.get("v"),
+                "mppt_exp_a": m.get("exp"),
+                "mppt_strings": m.get("strings"),
+                "note": note
+            }
+
+    # If physical strings under observation exist, add them directly to active problems
+    if str_telem and str_telem.get("under_observation_strings"):
+        for obs in str_telem["under_observation_strings"]:
+            matching_s_id = None
+            for sid, s_data in strings.items():
+                if s_data.get("string_code") == obs.get("string_code"):
+                    matching_s_id = sid
+                    break
+            sev = "red" if obs.get("severity") == "critical" else "yellow"
+            s_label = f"STR {obs.get('string_code')}" if obs.get("string_code") else obs.get("string_id")
+            problems.append({
+                "key": "CORRENTE DC STRINGA",
+                "type": "CORRENTE DC STRINGA",
+                "severity": sev,
+                "scope": "string",
+                "element": matching_s_id or obs.get("string_id"),
+                "string_code": obs.get("string_code"),
+                "message": f"{s_label} ({obs.get('inverter_id')} MPPT {obs.get('mppt'):02d}-{obs.get('input_letter')}): {obs.get('reason')}",
+                "inverters": [_inv_id(obs.get("inverter_id"))],
+                "mppts": [f"{_inv_id(obs.get('inverter_id'))}-MPPT{obs.get('mppt'):02d}"],
+                "strings": [matching_s_id] if matching_s_id else [],
+                "trackers": []
+            })
 
     # an MPPT off its expected current is a problem in its own right, so it is
     # listed and clickable even when the watchdog has not yet held it long
@@ -468,6 +618,21 @@ def get_surveyed_state(target_date: str = None) -> dict:
         "counts": counts
     }
 
+    # Attach detailed string telemetry if available (reuse str_telem loaded above)
+    try:
+        if str_telem and str_telem.get("inverters"):
+            res["string_telemetry"] = str_telem
+            res["strings_under_observation"] = str_telem.get("under_observation_strings", [])
+            inv_str_map = str_telem["inverters"]
+            for iid, inv_obj in res["inverters"].items():
+                alt_id = iid.replace("-INV", "-")
+                if alt_id in inv_str_map:
+                    inv_obj["strings_telemetry"] = inv_str_map[alt_id]
+                elif iid in inv_str_map:
+                    inv_obj["strings_telemetry"] = inv_str_map[iid]
+    except Exception as e:
+        logger.warning(f"[SURVEYED-MAP] Could not attach string telemetry: {e}")
+
     # Cache this state as the last known good state if it has valid inverter data
     if counts["inverters"]["green"] + counts["inverters"]["yellow"] + counts["inverters"]["red"] > 0:
         _LAST_VALID_SURVEYED_STATE = res
@@ -534,6 +699,9 @@ def get_panel_serials(string_id: str = None, tracker_id: str = None) -> dict:
 def get_inverter_detail(inverter_id: str, target_date: str = None) -> dict:
     """Everything behind one inverter: production now, then every tracker, TCU,
     MPPT and string under it with the status each currently holds."""
+    norm_id = _inv_id(inverter_id)
+    if norm_id:
+        inverter_id = norm_id
     layout = load_surveyed_layout()
     state = get_surveyed_state(target_date)
     if not layout or state.get("error"):
@@ -551,10 +719,21 @@ def get_inverter_detail(inverter_id: str, target_date: str = None) -> dict:
             "strings": []})
         st = state["strings"].get(s["id"], {})
         t["strings"].append({
-            "string": s["id"], "mppt": s["mppt"], "status": st.get("status", "grey"),
-            "per_string_a": st.get("per_string_a"), "basis_a": st.get("basis_a"),
-            "mppt_a": st.get("mppt_a"), "mppt_exp_a": st.get("mppt_exp_a"),
-            "mppt_strings": st.get("mppt_strings"), "note": st.get("note")})
+            "string": s["id"],
+            "string_code": st.get("string_code"),
+            "input_letter": st.get("input_letter"),
+            "input_number": st.get("input_number"),
+            "mppt": s["mppt"],
+            "status": st.get("status", "grey"),
+            "per_string_a": st.get("per_string_a"),
+            "inverter_avg_a": st.get("inverter_avg_a"),
+            "basis_a": st.get("basis_a"),
+            "ratio": st.get("ratio"),
+            "mppt_a": st.get("mppt_a"),
+            "mppt_exp_a": st.get("mppt_exp_a"),
+            "mppt_strings": st.get("mppt_strings"),
+            "note": st.get("note")
+        })
     trackers = sorted(by_tracker.values(), key=lambda t: int(t["tracker"].split()[1]))
 
     counts = {"green": 0, "yellow": 0, "red": 0, "grey": 0}
@@ -574,6 +753,18 @@ def get_inverter_detail(inverter_id: str, target_date: str = None) -> dict:
                           "open_circuit": d.get("open_circuit")})
     total = sum(r["v"] for r in mppt_rows if isinstance(r.get("v"), (int, float)))
     dc_tot = round(total, 1) if total else inv.get("dc_total_a")
+
+    # Attach fine-grained physical string details
+    try:
+        from db.db_manager import get_inverter_strings_detail
+        detail_data = get_inverter_strings_detail(inverter_id, target_date)
+        strings_detail = detail_data.get("strings", [])
+        mppts_detail = detail_data.get("mppts", [])
+    except Exception as e:
+        logger.warning(f"[SURVEYED-MAP] Could not attach inverter strings detail: {e}")
+        strings_detail = []
+        mppts_detail = []
+
     return {"inverter": inverter_id, "date": state["date"], "hour": state.get("hour"),
             "status": inv.get("status", "grey"),
             "production": {"ac_w": inv.get("ac_v"), "dc_a": inv.get("dc_v"),
@@ -583,6 +774,8 @@ def get_inverter_detail(inverter_id: str, target_date: str = None) -> dict:
                            "iso": inv.get("iso_v"), "comms_lost": inv.get("comms_lost"),
                            "data_time": inv.get("data_time")},
             "counts": counts, "trackers": trackers, "mppts": mppt_rows,
+            "string_currents": strings_detail,
+            "mppt_channels": mppts_detail,
             "thresholds": state.get("thresholds", {}).get("dc", {})}
 
 

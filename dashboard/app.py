@@ -143,7 +143,13 @@ async def add_security_headers(request, call_next):
             "/static/login.html",
             "/static/get_landing.html",
             "/static/lucide.min.js",
-            "/static/style.css"
+            "/static/style.css",
+            "/static/v2.html",
+            "/static/v2.css",
+            "/static/v2.js",
+            "/static/plant_map_surveyed.js",
+            "/static/plant_map_surveyed.css",
+            "/static/apexcharts.min.js"
         }
         if path not in public_assets:
             if not is_authenticated(request):
@@ -371,6 +377,14 @@ async def scada_dashboard(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=307)
     return FileResponse(str(STATIC_DIR / "index.html"))
+
+@app.get("/v2")
+async def scada_dashboard_v2(request: Request):
+    """Live SCADA NOC Wall Display V2 (Always-On Screen Edition)."""
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=307)
+    return FileResponse(str(STATIC_DIR / "v2.html"))
+
 
 @app.get("/api/plants/summary")
 async def get_plants_summary(request: Request):

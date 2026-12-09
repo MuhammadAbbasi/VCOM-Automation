@@ -75,6 +75,7 @@ FAULT_THRESHOLDS: dict[str, int] = {
     "TRACKER":            60,
     "GRID LIMIT CHANGE":   0,  # immediate
     "PLANT OUTAGE":       15,
+    "CABIN OFFLINE":      15,
 }
 
 # Maps snapshot fault type → Odoo model field values
@@ -157,6 +158,13 @@ FAULT_ODOO_MAP: dict[str, dict] = {
         "intervento_richiesto": True,
     },
     "PLANT OUTAGE": {
+        "anomalia_tipo":       "rete",
+        "anomalia_priorita":   "urgente",
+        "intervento_tipo":     "guasto",
+        "intervento_priorita": "urgente",
+        "intervento_richiesto": True,
+    },
+    "CABIN OFFLINE": {
         "anomalia_tipo":       "rete",
         "anomalia_priorita":   "urgente",
         "intervento_tipo":     "guasto",
@@ -246,8 +254,15 @@ def scan_active_faults(snapshot: dict, stale_trackers: list) -> dict[str, dict]:
     """
     faults: dict[str, dict] = {}
 
+    anomalies = snapshot.get("active_anomalies", [])
+    offline_cabins = {
+        str(a.get("id", "")).replace("SUB_OFFLINE_", "")
+        for a in anomalies
+        if str(a.get("id", "")).startswith("SUB_OFFLINE_")
+    }
+
     # From active_anomalies (watchdog-tracked faults)
-    for anomaly in snapshot.get("active_anomalies", []):
+    for anomaly in anomalies:
         fault_type = anomaly.get("type", "").strip().upper()
         fault_id   = anomaly.get("id", "")
         inverter   = anomaly.get("inverter", "PLANT")
@@ -256,6 +271,9 @@ def scan_active_faults(snapshot: dict, stale_trackers: list) -> dict[str, dict]:
 
         # Normalise type names to match FAULT_THRESHOLDS keys
         matched_type = _match_fault_type(fault_type)
+        if matched_type == "COMM LOST":
+            if severity == "grey" or any(tx in fault_id or tx in inverter for tx in offline_cabins):
+                continue
         if matched_type and fault_id:
             faults[fault_id] = {
                 "type":     matched_type,
@@ -278,9 +296,18 @@ def scan_active_faults(snapshot: dict, stale_trackers: list) -> dict[str, dict]:
 
 
 _FAULT_TYPE_ALIASES: dict[str, str] = {
-    # Watchdog emits "INSULATION FAULT" or "GUASTO ISOLAMENTO"; engine key is "ISO FAULT" — no substring overlap
-    "INSULATION FAULT": "ISO FAULT",
-    "GUASTO ISOLAMENTO": "ISO FAULT",
+    # Watchdog emits Italian fault names that do not share substrings with FAULT_THRESHOLDS keys
+    "INSULATION FAULT":    "ISO FAULT",
+    "GUASTO ISOLAMENTO":   "ISO FAULT",
+    "CABINA OFFLINE":      "CABIN OFFLINE",
+    "COMUNICAZIONE PERSA": "COMM LOST",
+    "INVERTER SCATTATO":   "INVERTER TRIP",
+    "PR BASSO":            "LOW PR",
+    "PR CRITICO":          "CRIT PR",
+    "TEMPERATURA ALTA":    "HIGH TEMP",
+    "TEMPERATURA CRITICA": "CRIT TEMP",
+    "DC CRITICO":          "DC CRITICAL",
+    "LIMITAZIONE DA RETE": "GRID LIMIT CHANGE",
 }
 
 
@@ -410,6 +437,7 @@ def _action_text(fault_type: str) -> str:
         "TRACKER":            "Check tracker NCU/TCU communication and power supply.",
         "GRID LIMIT CHANGE":    "Grid operator has applied production curtailment.",
         "INVERTER DC OFFLINE":  "All MPPT inputs offline — check inverter DC bus, trip state, and string fuses.",
+        "CABIN OFFLINE":        "Entire MV substation/cabin offline — inspect MV switchgear, transformer protection relay, and cabin datalogger.",
     }
     return actions.get(fault_type, "Inspect device and consult SCADA logs.")
 
@@ -435,10 +463,16 @@ def open_ticket(client, fault_id: str, fault: dict, state: dict, session_id: int
         "TRACKER": "Tracker Offline",
         "GRID LIMIT CHANGE": "Grid Limit Change",
         "INVERTER DC OFFLINE": "Inverter DC Offline",
+        "CABIN OFFLINE": "Cabin Offline",
     }
     title_type = FAULT_TITLE_MAP.get(fault['type'], fault['type'].title())
     inv_clean = fault['inverter'].replace("INV ", "").replace("Inverter ", "").strip()
-    titolo = f"Inverter {inv_clean} - {title_type}" if "TX" in inv_clean else f"{inv_clean} - {title_type}"
+    if inv_clean.upper().startswith("CABINA"):
+        titolo = f"Cabina {inv_clean[6:].strip()} - {title_type}"
+    elif "TX" in inv_clean:
+        titolo = f"Inverter {inv_clean} - {title_type}"
+    else:
+        titolo = f"{inv_clean} - {title_type}"
     descrizione = build_ticket_body(fault_id, fault, first_detected)
     causa_guasto = build_ticket_body(fault_id, fault, first_detected)
 

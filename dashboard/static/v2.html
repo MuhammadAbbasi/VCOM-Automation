@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="it">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mazara SCADA NOC | Control Room Display V2</title>
+  <meta name="description" content="Dashboard SCADA NOC V2 per sala controllo e monitor sempre attivo (wall display). Telemetria inverter con LED verticali, tracker, stringhe e mappa interattiva.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/plant_map_surveyed.css?v=v9_scrollable_problems" />
+  <link rel="stylesheet" href="/static/v2.css?v=noc_v2_1" />
+  <script src="/static/lucide.min.js" defer></script>
+  <script src="/static/plant_map_surveyed.js?v=v9_scrollable_problems" defer></script>
+  <script src="/static/v2.js?v=noc_v2_1" defer></script>
+</head>
+
+<body class="noc-body">
+  <!-- Top Global SCADA Header -->
+  <header class="noc-header">
+    <div class="noc-brand">
+      <div class="noc-logo-ring">
+        <span class="noc-pulse-dot"></span>
+        <i data-lucide="sun" class="noc-brand-icon"></i>
+      </div>
+      <div class="noc-brand-text">
+        <div class="noc-title">MAZARA <span>SCADA NOC</span></div>
+        <div class="noc-subtitle">SALA CONTROLLO &bull; DISPLAY SEMPRE ATTIVO V2</div>
+      </div>
+    </div>
+
+    <!-- Live Status Indicators -->
+    <div class="noc-status-bar">
+      <div class="noc-status-pill online">
+        <span class="status-dot green pulse"></span>
+        <span>SISTEMA <b>ONLINE</b></span>
+      </div>
+      <div id="noc-link-pill" class="noc-status-pill link-ok">
+        <i data-lucide="radio" class="pill-icon"></i>
+        <span id="noc-link-text">LINK: ATTIVO</span>
+      </div>
+      <div class="noc-status-pill meta">
+        <i data-lucide="database" class="pill-icon"></i>
+        <span>VCOM: <b id="noc-plant-id">XXXXXXX</b></span>
+      </div>
+      <div class="noc-status-pill clock">
+        <i data-lucide="clock" class="pill-icon"></i>
+        <span id="noc-wall-clock">--:--:--</span>
+        <span class="clock-date" id="noc-wall-date">--/--/----</span>
+      </div>
+    </div>
+
+    <!-- Kiosk Auto-Rotation & View Controls -->
+    <div class="noc-controls">
+      <!-- Auto-cycle countdown badge -->
+      <div class="noc-kiosk-pill" id="noc-kiosk-pill" title="Auto-rotazione tra Panoramica e Mappa ogni 30s">
+        <div class="kiosk-progress-ring">
+          <svg viewBox="0 0 36 36" class="circular-chart">
+            <path class="circle-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+            <path id="kiosk-circle-progress" class="circle" stroke-dasharray="100, 100" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+          </svg>
+        </div>
+        <span id="noc-kiosk-label" class="kiosk-label">MAPPA TRA 30s</span>
+      </div>
+
+      <!-- Rotation Pause/Resume -->
+      <button id="noc-btn-toggle-rotate" class="noc-btn" title="Pausa / Riprendi auto-rotazione 30s" aria-label="Pausa auto-rotazione">
+        <i data-lucide="pause" class="btn-icon" id="noc-icon-pause"></i>
+        <span id="noc-text-pause">PAUSA</span>
+      </button>
+
+      <!-- View Switchers -->
+      <div class="noc-view-switch">
+        <button id="noc-btn-view-overview" class="noc-switch-btn active" data-view="overview" aria-label="Visualizza Panoramica SCADA">
+          <i data-lucide="layout-grid" class="btn-icon"></i>
+          <span>PANORAMICA NOC</span>
+        </button>
+        <button id="noc-btn-view-map" class="noc-switch-btn" data-view="map" aria-label="Visualizza Mappa Impianto GIS">
+          <i data-lucide="map" class="btn-icon"></i>
+          <span>SOLO MAPPA GIS</span>
+        </button>
+      </div>
+
+      <!-- Fullscreen & Standard View link -->
+      <button id="noc-btn-fullscreen" class="noc-btn icon-only" title="Schermo Intero (F11)" aria-label="Attiva Schermo Intero">
+        <i data-lucide="maximize" class="btn-icon"></i>
+      </button>
+      <a href="/dashboard" class="noc-btn back-v1" title="Torna alla Dashboard Standard">
+        <i data-lucide="external-link" class="btn-icon"></i>
+        <span>V1</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Vital Plant KPI Ribbon (Always visible across room) -->
+  <section class="noc-kpi-ribbon">
+    <!-- Active Power -->
+    <div class="kpi-card power">
+      <div class="kpi-top">
+        <span class="kpi-label">POTENZA ATTIVA TOTALE</span>
+        <i data-lucide="zap" class="kpi-icon text-cyan"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-cyan" id="kpi-total-power">--</span>
+        <span class="kpi-unit">MW</span>
+      </div>
+      <div class="kpi-sub" id="kpi-total-power-kw">-- kW erogati</div>
+      <div class="kpi-meter-bar">
+        <div class="kpi-meter-fill cyan" id="kpi-power-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- Daily Energy -->
+    <div class="kpi-card energy">
+      <div class="kpi-top">
+        <span class="kpi-label">ENERGIA PRODOTTA OGGI</span>
+        <i data-lucide="battery-charging" class="kpi-icon text-emerald"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-emerald" id="kpi-daily-energy">--</span>
+        <span class="kpi-unit">MWh</span>
+      </div>
+      <div class="kpi-sub" id="kpi-daily-energy-kwh">-- kWh cumulati</div>
+      <div class="kpi-meter-bar">
+        <div class="kpi-meter-fill emerald" id="kpi-energy-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- Plant PR -->
+    <div class="kpi-card pr">
+      <div class="kpi-top">
+        <span class="kpi-label">PR MEDIO OGGI</span>
+        <i data-lucide="gauge" class="kpi-icon text-amber"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-amber" id="kpi-avg-pr">--</span>
+        <span class="kpi-unit">%</span>
+      </div>
+      <div class="kpi-sub">Target di esercizio: <b>&gt;80%</b></div>
+      <div class="kpi-meter-bar">
+        <div class="kpi-meter-fill amber" id="kpi-pr-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- Solar Irradiance POA -->
+    <div class="kpi-card poa">
+      <div class="kpi-top">
+        <span class="kpi-label">IRRAGGIAMENTO SOLARE (POA)</span>
+        <i data-lucide="sun-medium" class="kpi-icon text-yellow"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-yellow" id="kpi-poa">--</span>
+        <span class="kpi-unit">W/m²</span>
+      </div>
+      <div class="kpi-sub" id="kpi-poa-detail">Sensore JB1_POA &bull; GHI --</div>
+      <div class="kpi-meter-bar">
+        <div class="kpi-meter-fill yellow" id="kpi-poa-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- Inverters Online -->
+    <div class="kpi-card inverters">
+      <div class="kpi-top">
+        <span class="kpi-label">INVERTER ONLINE</span>
+        <i data-lucide="cpu" class="kpi-icon text-emerald"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-emerald" id="kpi-inv-online">--</span>
+        <span class="kpi-total">/ 36</span>
+      </div>
+      <div class="kpi-sub" id="kpi-inv-breakdown"><span class="badge-dot green"></span> 36 Operativi &bull; 0 Allarmi</div>
+    </div>
+
+    <!-- Trackers in Auto -->
+    <div class="kpi-card trackers">
+      <div class="kpi-top">
+        <span class="kpi-label">TRACKER IN INSEGUIMENTO</span>
+        <i data-lucide="compass" class="kpi-icon text-cyan"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-cyan" id="kpi-trk-auto">--</span>
+        <span class="kpi-total">/ 370</span>
+      </div>
+      <div class="kpi-sub" id="kpi-trk-breakdown">Modalità Auto (AM) &bull; NCU 1/2/3 OK</div>
+    </div>
+
+    <!-- Strings Active -->
+    <div class="kpi-card strings">
+      <div class="kpi-top">
+        <span class="kpi-label">STRINGHE MONITORATE</span>
+        <i data-lucide="workflow" class="kpi-icon text-blue"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-blue" id="kpi-str-active">808</span>
+        <span class="kpi-total">/ 808</span>
+      </div>
+      <div class="kpi-sub" id="kpi-str-breakdown">432 Canali MPPT bilanciati</div>
+    </div>
+
+    <!-- Live Issues Counter -->
+    <div class="kpi-card alarms" id="kpi-card-alarms" onclick="switchToMapAndFilterIssues()">
+      <div class="kpi-top">
+        <span class="kpi-label">ANOMALIE ATTIVE</span>
+        <i data-lucide="alert-triangle" class="kpi-icon text-green" id="kpi-alarm-icon"></i>
+      </div>
+      <div class="kpi-value-row">
+        <span class="kpi-val text-green" id="kpi-alarm-count">0</span>
+        <span class="kpi-sub-badge" id="kpi-alarm-sub">REGOLARE</span>
+      </div>
+      <div class="kpi-sub" id="kpi-alarm-hint">Nessun fermo o guasto critico</div>
+    </div>
+  </section>
+
+  <!-- VIEW 1: EXECUTIVE SCADA NOC OVERVIEW -->
+  <main id="noc-overview-view" class="noc-view active">
+    <!-- SECTION 1: 36 INVERTERS WITH VERTICAL LED TOWERS -->
+    <section class="noc-section inverters-section">
+      <div class="noc-section-header">
+        <div class="noc-sec-title">
+          <i data-lucide="activity" class="sec-icon text-cyan"></i>
+          <span>MATRICE TELEMETRIA INVERTER &bull; LED VERTICALI</span>
+          <span class="noc-sec-tag">36 UNITÀ SUN2000-185KTL &bull; 3 SOTTOCAMPI</span>
+        </div>
+        <div class="noc-led-legend">
+          <span class="legend-chip"><span class="led-dot pr"></span> PR</span>
+          <span class="legend-chip"><span class="led-dot temp"></span> TEMP</span>
+          <span class="legend-chip"><span class="led-dot dc"></span> DC</span>
+          <span class="legend-chip"><span class="led-dot ac"></span> AC</span>
+          <span class="legend-chip"><span class="led-dot iso"></span> ISO</span>
+          <span class="legend-divider">|</span>
+          <span class="legend-chip"><span class="badge-dot green"></span> OK</span>
+          <span class="legend-chip"><span class="badge-dot yellow"></span> Avviso</span>
+          <span class="legend-chip"><span class="badge-dot red"></span> Allarme</span>
+          <span class="legend-chip"><span class="badge-dot purple"></span> No State</span>
+        </div>
+      </div>
+
+      <!-- Substation Columns Container (TX1, TX2, TX3) -->
+      <div class="inverter-substations-grid">
+        <!-- SUBSTATION TX1 -->
+        <div class="substation-block" id="substation-tx1">
+          <div class="substation-header">
+            <div class="sub-name">
+              <span class="sub-badge tx1">TX1</span>
+              <span>CABINA EST</span>
+            </div>
+            <div class="sub-telemetry" id="sub-telemetry-tx1">-- kW &bull; 12/12 Online</div>
+          </div>
+          <div class="inverter-towers-row" id="towers-tx1">
+            <!-- 12 Vertical Towers injected dynamically -->
+          </div>
+        </div>
+
+        <!-- SUBSTATION TX2 -->
+        <div class="substation-block" id="substation-tx2">
+          <div class="substation-header">
+            <div class="sub-name">
+              <span class="sub-badge tx2">TX2</span>
+              <span>CABINA CENTRO</span>
+            </div>
+            <div class="sub-telemetry" id="sub-telemetry-tx2">-- kW &bull; 12/12 Online</div>
+          </div>
+          <div class="inverter-towers-row" id="towers-tx2">
+            <!-- 12 Vertical Towers injected dynamically -->
+          </div>
+        </div>
+
+        <!-- SUBSTATION TX3 -->
+        <div class="substation-block" id="substation-tx3">
+          <div class="substation-header">
+            <div class="sub-name">
+              <span class="sub-badge tx3">TX3</span>
+              <span>CABINA OVEST</span>
+            </div>
+            <div class="sub-telemetry" id="sub-telemetry-tx3">-- kW &bull; 12/12 Online</div>
+          </div>
+          <div class="inverter-towers-row" id="towers-tx3">
+            <!-- 12 Vertical Towers injected dynamically -->
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: OPERATIONAL DECK (TRACKERS & STRINGS LIVE DATA) -->
+    <section class="noc-section operations-deck">
+      <div class="deck-grid">
+        <!-- TRACKER OPERATIONS PANEL -->
+        <div class="deck-card tracker-card">
+          <div class="deck-card-header">
+            <div class="deck-card-title">
+              <i data-lucide="compass" class="deck-icon text-cyan"></i>
+              <span>CAMPO TRACKER SOLAR-TRACK (370 UNITÀ)</span>
+            </div>
+            <span class="deck-badge" id="trk-status-badge">TUTTI INSEGUIMENTO ATTIVO</span>
+          </div>
+
+          <div class="tracker-body-grid">
+            <!-- Left: Tracker Modes Breakdown -->
+            <div class="tracker-modes-col">
+              <div class="mode-item am">
+                <div class="mode-label">
+                  <span class="mode-indicator green"></span>
+                  <span>Auto Tracking (AM)</span>
+                </div>
+                <div class="mode-val" id="trk-mode-am">--</div>
+              </div>
+              <div class="mode-item wm">
+                <div class="mode-label">
+                  <span class="mode-indicator blue"></span>
+                  <span>Protezione Vento (WM)</span>
+                </div>
+                <div class="mode-val" id="trk-mode-wm">0</div>
+              </div>
+              <div class="mode-item mm">
+                <div class="mode-label">
+                  <span class="mode-indicator yellow"></span>
+                  <span>Modalità Manuale (MM)</span>
+                </div>
+                <div class="mode-val" id="trk-mode-mm">0</div>
+              </div>
+              <div class="mode-item ns">
+                <div class="mode-label">
+                  <span class="mode-indicator purple"></span>
+                  <span>Senza Stato / Offline</span>
+                </div>
+                <div class="mode-val" id="trk-mode-ns">0</div>
+              </div>
+              <div class="mode-item dev">
+                <div class="mode-label">
+                  <span class="mode-indicator amber"></span>
+                  <span>Scostamento Angolo (&gt;6°)</span>
+                </div>
+                <div class="mode-val" id="trk-mode-dev">--</div>
+              </div>
+            </div>
+
+            <!-- Center: Solar Sun Vector Angle Meter -->
+            <div class="tracker-angle-col">
+              <div class="angle-header">
+                <span>INSEGUIMENTO SOLARE VETTORIALE</span>
+                <span id="trk-angle-deviation-badge" class="badge-ok">SCARTO OTTIMALE</span>
+              </div>
+              <div class="angle-visual-box">
+                <div class="angle-dial">
+                  <div class="dial-needle" id="tracker-dial-needle" style="transform: rotate(0deg)"></div>
+                  <div class="dial-center-dot"></div>
+                </div>
+                <div class="angle-readouts">
+                  <div class="angle-readout">
+                    <span class="angle-k">TARGET TEORICO</span>
+                    <span class="angle-v" id="trk-target-angle">--.-°</span>
+                  </div>
+                  <div class="angle-readout">
+                    <span class="angle-k">ANGOLO REALE</span>
+                    <span class="angle-v" id="trk-actual-angle">--.-°</span>
+                  </div>
+                  <div class="angle-readout">
+                    <span class="angle-k">ERRORE MEDIO</span>
+                    <span class="angle-v text-cyan" id="trk-avg-deviation">--.-°</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- NCU Sub-Controllers -->
+              <div class="ncu-strip">
+                <div class="ncu-cell" id="ncu-cell-1">
+                  <span class="ncu-name">NCU 01 (Area 1-2)</span>
+                  <span class="ncu-val" id="ncu-val-1">-- / --</span>
+                </div>
+                <div class="ncu-cell" id="ncu-cell-2">
+                  <span class="ncu-name">NCU 02 (Area 3-4)</span>
+                  <span class="ncu-val" id="ncu-val-2">-- / --</span>
+                </div>
+                <div class="ncu-cell" id="ncu-cell-3">
+                  <span class="ncu-name">NCU 03 (Area 5-6)</span>
+                  <span class="ncu-val" id="ncu-val-3">-- / --</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Deviated Trackers Watchlist -->
+            <div class="tracker-watchlist-col">
+              <div class="watchlist-header">
+                <span>ATTENZIONE DEVIATORI / EVENTI</span>
+                <span class="watchlist-count" id="trk-deviated-count">0</span>
+              </div>
+              <div class="watchlist-list" id="trk-watchlist-items">
+                <!-- Injected dynamically -->
+                <div class="watchlist-empty">Tutti i 370 tracker allineati correttamente al raggio solare.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- STRING & MPPT PERFORMANCE PANEL -->
+        <div class="deck-card string-card">
+          <div class="deck-card-header">
+            <div class="deck-card-title">
+              <i data-lucide="workflow" class="deck-icon text-blue"></i>
+              <span id="deck-section-title">PRESTAZIONI STRINGHE DC (808 STRINGHE ATTIVE)</span>
+            </div>
+            <div class="deck-view-switcher" id="deck-view-switcher">
+              <button class="deck-view-pill active" id="deck-view-btn-string" onclick="switchDeckView('string')">
+                <i data-lucide="cpu" style="width:12px; height:12px;"></i>
+                <span>STRINGHE (808)</span>
+              </button>
+              <button class="deck-view-pill" id="deck-view-btn-mppt" onclick="switchDeckView('mppt')">
+                <i data-lucide="layers" style="width:12px; height:12px;"></i>
+                <span>MPPT (432)</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="string-body-grid">
+            <!-- Left: String Health breakdown -->
+            <div class="string-kpis-col">
+              <div class="str-stat-box">
+                <span class="str-k">STRINGHE NOMINALI (VERDI)</span>
+                <span class="str-v text-emerald" id="str-count-green">808</span>
+                <span class="str-pct">100% della flotta</span>
+              </div>
+              <div class="str-stat-box">
+                <span class="str-k">SOTTO-SOGLIA (GIALLO 50-85%)</span>
+                <span class="str-v text-amber" id="str-count-yellow">0</span>
+                <span class="str-pct">Mismatch o sporcamento</span>
+              </div>
+              <div class="str-stat-box">
+                <span class="str-k">ANOMALIA / SPENTE (ROSSO &lt;50%)</span>
+                <span class="str-v text-red" id="str-count-red">0</span>
+                <span class="str-pct">Circuito aperto o fusibile</span>
+              </div>
+              <div class="str-stat-box">
+                <span class="str-k">CORRENTE MEDIA DI STRINGA</span>
+                <span class="str-v text-cyan" id="str-avg-current">-- A</span>
+                <span class="str-pct" id="str-current-ratio">Conforme a POA</span>
+              </div>
+            </div>
+
+            <!-- Right: String Watchlist / Anomalies with 1-click spot locate -->
+            <div class="string-watchlist-col">
+              <div class="watchlist-header">
+                <span>STRINGHE SOTTO OSSERVAZIONE</span>
+                <span class="watchlist-count" id="str-watchlist-count">0</span>
+              </div>
+              <div class="watchlist-list" id="str-watchlist-items">
+                <!-- Injected dynamically -->
+                <div class="watchlist-empty">Nessuna stringa scollegata o in circuito aperto. Erogazione omogenea.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: INTEGRATED PLANT MAP (FULL SCREEN NOC OVERVIEW) -->
+    <section class="noc-section overview-map-section" id="overview-map-section">
+      <!-- Map HUD Action Toolbar -->
+      <div class="map-hud-bar">
+        <div class="hud-left">
+          <div class="hud-title">
+            <i data-lucide="map" class="hud-icon text-cyan"></i>
+            <span>MAPPA TOPOLOGICA AS-BUILT &bull; LOCALIZZATORE ANOMALIE SUL POSTO</span>
+          </div>
+          <span class="hud-meta">370 Tracker &bull; 808 Stringhe &bull; 432 MPPT &bull; 36 Inverter</span>
+        </div>
+
+        <!-- Quick Spatial Camera Presets -->
+        <div class="hud-presets">
+          <button class="hud-btn active" id="btn-zoom-all" onclick="mapPresetZoom('all')">
+            <i data-lucide="globe" class="btn-icon"></i> TUTTO IMPIANTO
+          </button>
+          <button class="hud-btn" id="btn-zoom-tx1" onclick="mapPresetZoom('TX1')">
+            <span class="hud-tx-badge tx1">TX1</span> SOTTOCAMPO EST
+          </button>
+          <button class="hud-btn" id="btn-zoom-tx2" onclick="mapPresetZoom('TX2')">
+            <span class="hud-tx-badge tx2">TX2</span> SOTTOCAMPO CENTRO
+          </button>
+          <button class="hud-btn" id="btn-zoom-tx3" onclick="mapPresetZoom('TX3')">
+            <span class="hud-tx-badge tx3">TX3</span> SOTTOCAMPO OVEST
+          </button>
+          <button class="hud-btn danger" id="btn-zoom-issues" onclick="mapPresetZoom('issues')">
+            <i data-lucide="crosshair" class="btn-icon"></i> FOCUS ANOMALIE (<span id="map-issues-btn-count">0</span>)
+          </button>
+          <button class="hud-btn icon-only" onclick="toggleMapSoloView()" title="Ingrandisci mappa a tutto schermo">
+            <i data-lucide="maximize-2" class="btn-icon" id="map-solo-btn-icon"></i>
+          </button>
+        </div>
+
+        <!-- Map Zoom Controls -->
+        <div class="hud-zoom-controls">
+          <button class="hud-mini-btn" id="map-zoom-in" title="Ingrandisci">+</button>
+          <button class="hud-mini-btn" id="map-zoom-out" title="Riduci">-</button>
+          <button class="hud-mini-btn" id="map-zoom-fit" title="Adatta a schermo">⛶</button>
+        </div>
+      </div>
+
+      <!-- Map Canvas Container with Floating Spot Problem Navigator -->
+      <div class="map-stage-wrapper">
+        <!-- Main Surveyed Map Root -->
+        <div id="surveyed-map-root" class="surveyed-map-container"></div>
+
+        <!-- Floating Spot Problem Navigator Drawer -->
+        <aside class="spot-problem-navigator" id="spot-problem-navigator">
+          <div class="spot-nav-header">
+            <div class="spot-nav-title">
+              <i data-lucide="target" class="spot-icon text-red"></i>
+              <span>INDICE ANOMALIE SUL POSTO</span>
+            </div>
+            <span class="spot-badge" id="spot-active-badge">0 EVENTI</span>
+          </div>
+          <div class="spot-nav-instruction">
+            Clicca un'anomalia per centrare istantaneamente la telecamera sul punto esatto del campo.
+          </div>
+          <div class="spot-problem-list" id="spot-problem-list">
+            <!-- Problem items injected dynamically -->
+            <div class="spot-empty">Nessun problema attivo. L'impianto funziona a pieno regime.</div>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <!-- Floating Tooltip for DC Strings Hover -->
+  <div id="dc-string-tooltip" class="noc-dc-tooltip" style="display: none;"></div>
+
+  <!-- Inverter Deep Telemetry Modal -->
+  <div class="noc-modal-overlay" id="inverter-modal" style="display: none;">
+    <div class="noc-modal-content">
+      <div class="modal-header">
+        <div class="modal-title-row">
+          <span class="modal-badge" id="modal-inv-badge">TX1-01</span>
+          <h3 id="modal-inv-title">Inverter TX1-01 Telemetria Dettagliata</h3>
+        </div>
+        <button class="modal-close-btn" onclick="closeInverterModal()">&times;</button>
+      </div>
+      <div class="modal-body" id="modal-inv-body">
+        <!-- Dynamically rendered -->
+      </div>
+      <div class="modal-footer">
+        <button class="noc-btn cyan" id="modal-btn-locate-map" onclick="locateCurrentInverterOnMap()">
+          <i data-lucide="map-pin" class="btn-icon"></i>
+          <span>LOCALIZZA INVERTER SULLA MAPPA</span>
+        </button>
+        <button class="noc-btn" onclick="closeInverterModal()">CHIUDI</button>
+      </div>
+    </div>
+  </div>
+</body>
+
+</html>

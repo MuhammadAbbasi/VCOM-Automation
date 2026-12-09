@@ -453,8 +453,10 @@ def build_status_message(data: dict) -> str:
         seen, count = set(), 0
         for a in alerts:
             inv   = a.get("inverter", "?") if isinstance(a, dict) else str(a)
-            atype = a.get("rule", a.get("type", "Anomalia")) if isinstance(a, dict) else ""
-            entry = f" • {inv} — {atype}" if atype else f" • {inv}"
+            atype = a.get("type") or a.get("rule") or "Anomalia" if isinstance(a, dict) else ""
+            sev   = str(a.get("severity", "yellow")).lower() if isinstance(a, dict) else "yellow"
+            icon  = "🔴" if sev in ("red", "critical") else "🟡"
+            entry = f" • {icon} {inv} — {atype}" if atype else f" • {icon} {inv}"
             if entry not in seen:
                 seen.add(entry)
                 lines.append(entry)
@@ -545,17 +547,22 @@ def build_alerts_message(data: dict) -> str:
             warnings.append(f"🟡  • {a}")
             continue
         inv      = a.get("inverter", "?")
-        atype    = a.get("rule", a.get("type", "Anomalia"))
-        severity = str(a.get("severity", "")).upper()
-        since    = a.get("since", a.get("start_time", ""))
+        atype    = a.get("type") or a.get("rule") or "Anomalia"
+        severity = str(a.get("severity", "")).lower()
+        since    = a.get("trip_time") or a.get("since") or a.get("start_time", "")
         try:
             since_fmt = datetime.fromisoformat(since).strftime("%H:%M") if since else ""
         except Exception:
             since_fmt = ""
-        line = f" • *{inv}* — {atype}" + (f" _(dalle {since_fmt})_" if since_fmt else "")
+        msg = a.get("message", "")
+        msg_detail = f" — {msg}" if msg else ""
+        line = f" • *{inv}* — {atype}{msg_detail}" + (f" _(dalle {since_fmt})_" if since_fmt else "")
         if line in seen: continue
         seen.add(line)
-        (critical if severity == "CRITICAL" else warnings).append(line)
+        if severity in ("red", "critical", "crit"):
+            critical.append(line)
+        else:
+            warnings.append(line)
 
     lines = [f"🚨 *Allarmi Attivi ({len(critical)+len(warnings)})*", "━━━━━━━━━━━━━━━━━━━"]
     if critical:
@@ -619,17 +626,22 @@ def build_inverters_message(data: dict) -> str:
     by_tx: dict[str, list] = {"TX1": [], "TX2": [], "TX3": []}
     for name, h in sorted(inv_health.items()):
         tx = _tx_of(name)
-        status = str(h.get("status", "ok")).upper()
-        pr     = h.get("pr_v")
-        ac     = h.get("ac_v")
-        if status in ("CRITICAL", "TRIPPED", "FAULT"):
+        ac_st = h.get("ac_power", "green")
+        pr_st = h.get("pr", "green")
+        overall_st = h.get("overall_status", "green")
+        is_comms_lost = h.get("comms_lost_flag", False)
+
+        if is_comms_lost or ac_st in ("grey", "no_state") or overall_st in ("grey", "no_state"):
+            icon = "⚫" if is_comms_lost else "⚪"
+        elif ac_st == "red" or pr_st == "red" or overall_st == "red":
             icon = "🔴"
-        elif status in ("WARNING", "COMM_LOST", "COMMS_LOST"):
+        elif ac_st == "yellow" or pr_st == "yellow":
             icon = "🟡"
-        elif status == "OFFLINE":
-            icon = "⚫"
         else:
             icon = "🟢"
+
+        pr = h.get("pr_v")
+        ac = h.get("ac_v")
         detail = ""
         if pr is not None:
             detail += f" PR:{float(pr):.0f}%"
@@ -646,15 +658,32 @@ def build_inverters_message(data: dict) -> str:
 
 def build_inverter_detail(data: dict, name: str) -> str:
     inv_health = data.get("inverter_health", {})
-    key = next((k for k in inv_health if k.upper() == name.upper()), None)
+    target = name.strip().upper()
+    target_clean = target.replace("INV ", "").strip()
+
+    # Try exact match, or with "INV " prefix, or without "INV " prefix
+    key = next((k for k in inv_health if k.upper() in (target, f"INV {target_clean}", target_clean)), None)
     if not key:
-        return f"⚠️ Inverter `{name}` non trovato. Controlla il nome (es. TX1-03)."
-    h      = inv_health[key]
-    status = str(h.get("status", "ok")).upper()
-    lines  = [
+        return f"⚠️ Inverter `{name}` non trovato. Controlla il nome (es. TX1-08 o INV TX1-08)."
+    h = inv_health[key]
+    ac_st = h.get("ac_power", "green")
+    pr_st = h.get("pr", "green")
+    overall_st = h.get("overall_status", "green")
+    is_comms_lost = h.get("comms_lost_flag", False)
+
+    if is_comms_lost or ac_st in ("grey", "no_state") or overall_st in ("grey", "no_state"):
+        status_display = "⚫ COMUNICAZIONE PERSA"
+    elif ac_st == "red" or pr_st == "red" or overall_st == "red":
+        status_display = "🔴 CRITICO / SCATTATO"
+    elif ac_st == "yellow" or pr_st == "yellow":
+        status_display = "🟡 AVVISO (Potenza/PR ridotti)"
+    else:
+        status_display = "🟢 NORMALE (OK)"
+
+    lines = [
         f"🔌 *Inverter {key}*",
         "━━━━━━━━━━━━━━━━━━━",
-        f"*Stato:*  {status}",
+        f"*Stato:*  {status_display}",
     ]
     fields = [
         ("pr_v",   "PR",            "%",   1),
@@ -670,12 +699,22 @@ def build_inverter_detail(data: dict, name: str) -> str:
 
     alerts = [
         a for a in data.get("active_anomalies", [])
-        if isinstance(a, dict) and a.get("inverter", "").upper() == key.upper()
+        if isinstance(a, dict) and (
+            a.get("inverter", "").upper() in (key.upper(), target_clean, f"INV {target_clean}")
+            or a.get("id", "").startswith(f"{target_clean}_")
+            or f"_{target_clean}_" in a.get("id", "")
+        )
     ]
     if alerts:
         lines += ["", f"🚨 *Guasti Attivi ({len(alerts)}):*"]
         for a in alerts:
-            lines.append(f" • {a.get('rule', 'Anomalia')}")
+            atype = a.get("type") or a.get("rule") or "Anomalia"
+            msg = a.get("message", "")
+            icon = "🔴" if a.get("severity") == "red" else "🟡"
+            if msg:
+                lines.append(f" • {icon} *{atype}*: {msg}")
+            else:
+                lines.append(f" • {icon} *{atype}*")
     else:
         lines.append("\n✅ Nessun guasto attivo")
     return "\n".join(lines)

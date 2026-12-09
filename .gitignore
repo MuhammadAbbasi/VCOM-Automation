@@ -155,6 +155,7 @@ browser_logs/
 *.har
 VCOM_Screenshots/
 playwright_profile/
+playwright_profile_*/
 
 # ============================================================================
 # LEGACY & ARCHIVED CODE
@@ -245,4 +246,5 @@ artifacts/
 db/last_ai_audit.json
 run_monitor.pid
 _claude_check.py
+test_download_string_dc.py
 

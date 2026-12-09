@@ -1311,7 +1311,14 @@
     }
     var sel = this.sel;
     var head = el("div", "svm-side-head");
-    head.appendChild(el("span", "svm-side-title", sel.id));
+    var titleText = sel.id;
+    if (sel.kind === "string" && this.state && this.state.strings && this.state.strings[sel.id]) {
+      var sd = this.state.strings[sel.id];
+      if (sd.string_code) {
+        titleText = sel.id + " • STR " + sd.string_code + (sd.input_letter ? " (" + sd.input_letter + ")" : "");
+      }
+    }
+    head.appendChild(el("span", "svm-side-title", titleText));
     var up = el("button", "svm-btn svm-up", "Panoramica");
     up.title = "Torna alla panoramica generale";
     up.onclick = function () { self.select(null); self.fitAll(); };
@@ -1398,9 +1405,11 @@
       var sd = st.strings[sel.id];
       status = sd.status || "green";
       measuredA = sd.per_string_a != null ? sd.per_string_a : (sd.mppt_a != null ? sd.mppt_a : null);
-      expectedA = sd.mppt_exp_a != null ? sd.mppt_exp_a : null;
+      expectedA = sd.inverter_avg_a != null ? sd.inverter_avg_a : (sd.mppt_exp_a != null ? sd.mppt_exp_a : null);
       if (measuredA != null && expectedA != null && expectedA > 0) {
         ratio = Math.min(100, Math.round((measuredA / expectedA) * 100));
+      } else if (sd.ratio != null) {
+        ratio = sd.ratio;
       }
       note = sd.note;
     } else if (sel.kind === "mppt" && st.mppts && st.mppts[sel.id]) {
@@ -1430,12 +1439,13 @@
     badge.appendChild(el("span", null, statusLabel));
     monSec.appendChild(badge);
 
-    // 2. Active Issue Banner (if status is not green or if activeProblem / note exists)
-    if (status !== "green" || note || activeProblem) {
-      var bannerClass = status === "red" || (activeProblem && activeProblem.severity === "critical") ? "s-red" : "s-yellow";
+    // 2. Active Issue Banner (ONLY if status is not green or if activeProblem with severity != green)
+    var isProblem = (status === "red" || status === "yellow") || (activeProblem && activeProblem.severity !== "green");
+    if (isProblem) {
+      var bannerClass = (status === "red" || (activeProblem && activeProblem.severity === "critical")) ? "s-red" : "s-yellow";
       var banner = el("div", "svm-issue-banner " + bannerClass);
       var issueTitle = activeProblem ? (activeProblem.title || activeProblem.type || "ANOMALIA DC") : "AVVISO MONITORAGGIO";
-      var issueMsg = note || (activeProblem ? activeProblem.msg : "Prestazione ridotta rispetto all'atteso.");
+      var issueMsg = note || (activeProblem ? activeProblem.message || activeProblem.msg : "Prestazione ridotta rispetto all'atteso.");
 
       var headBox = el("div", "svm-issue-head");
       headBox.textContent = issueTitle;
@@ -1492,6 +1502,15 @@
     }
 
     if (s0) {
+      if (sel.kind === "string" && st.strings && st.strings[sel.id]) {
+        var sd = st.strings[sel.id];
+        if (sd.string_code) {
+          add("Codice Stringa Fisico", "STR " + sd.string_code);
+        }
+        if (sd.input_letter) {
+          add("Ingresso MPPT", (s0.mppt ? s0.mppt.split("-").pop() : "MPPT") + " • Ingresso " + sd.input_letter + (sd.input_number ? " (" + sd.input_number + ")" : ""));
+        }
+      }
       add("MPPT", s0.mppt);
       add("Inverter", s0.inverter);
       add("Cabina / TX", s0.tx);

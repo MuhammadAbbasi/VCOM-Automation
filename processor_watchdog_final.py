@@ -318,33 +318,53 @@ def get_production_start_time(ac_df: pd.DataFrame) -> tuple:
 
 
 def send_telegram_notification(text: str, settings: dict, use_personal: bool = False) -> None:
-    """Send a notification via Telegram Bot API."""
+    """Send a notification via Telegram Bot API to configured recipients with markdown retry."""
     tg = settings.get("telegram", {})
     if not tg.get("enabled", False):
         return
 
     token = tg.get("bot_token")
-    # For personal ID, fallback to chat_id if not present
-    chat_id = tg.get("personal_id") if use_personal else tg.get("chat_id")
-    if not chat_id: chat_id = tg.get("chat_id")
+    if not token:
+        logger.warning("Telegram enabled but bot_token missing.")
+        return
 
-    if not token or not chat_id:
-        logger.warning("Telegram enabled but token/chat_id missing.")
+    if use_personal:
+        targets = [tg.get("personal_id") or tg.get("chat_id")]
+    else:
+        # Send to group and personal ID if configured (deduplicated)
+        targets = []
+        for cid in [tg.get("chat_id"), tg.get("personal_id")]:
+            if cid and str(cid) not in targets:
+                targets.append(str(cid))
+
+    if not targets:
+        logger.warning("Telegram enabled but no target chat_id/personal_id found.")
         return
 
     import requests
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "Markdown"
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=10)
-        if resp.status_code != 200:
-            logger.error(f"Telegram API error: {resp.text}")
-    except Exception as e:
-        logger.error(f"Failed to send Telegram notification: {e}")
+
+    for target in targets:
+        payload = {
+            "chat_id": target,
+            "text": text,
+            "parse_mode": "Markdown"
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=10)
+            if resp.status_code != 200:
+                # Retry without markdown in case of unescaped formatting error
+                logger.warning(f"Telegram Markdown error for chat {target}: {resp.text}. Retrying plain text...")
+                payload.pop("parse_mode", None)
+                resp = requests.post(url, json=payload, timeout=10)
+                if resp.status_code != 200:
+                    logger.error(f"Telegram plain text error for chat {target}: {resp.text}")
+                else:
+                    logger.info(f"Telegram notification sent to {target} (plain text fallback)")
+            else:
+                logger.info(f"Telegram notification sent to {target}")
+        except Exception as e:
+            logger.error(f"Failed to send Telegram notification to {target}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +421,50 @@ def normalize_pr(val):
         except:
             return None
     return val if val > 1.5 else val * 100
+
+
+def _pick_latest_valid_row(df: pd.DataFrame, cols: list) -> tuple:
+    """Return (latest_valid_row, sorted_dedup_df) from a time-series metric table.
+
+    Deduplicates by Ora, sorts descending, counts non-empty valid values across
+    `cols`, and selects the newest slot with at least half of the day's peak
+    valid column count (never falling back to an all-NaN future-timestamp row).
+    """
+    if df is None or len(df) == 0 or not cols:
+        return None, None
+
+    if "Ora" in df.columns:
+        dedup = df.drop_duplicates(subset=["Ora"], keep="last").copy()
+        dedup["Ora_num"] = pd.to_numeric(dedup["Ora"], errors="coerce")
+        dedup = dedup.sort_values("Ora_num", ascending=False)
+    else:
+        dedup = df.copy()
+        dedup["Ora_num"] = pd.Series(range(len(dedup)), index=dedup.index, dtype=float)
+        dedup = dedup.iloc[::-1]
+
+    def _valid_count(row) -> int:
+        cnt = 0
+        for c in cols:
+            val = row.get(c)
+            if pd.notna(val) and str(val).strip().lower() not in ("x", ""):
+                cnt += 1
+        return cnt
+
+    counts = [_valid_count(row) for _, row in dedup.iterrows()]
+    max_valid = max(counts) if counts else 0
+    if max_valid == 0:
+        return None, dedup
+
+    min_req = max(1, (max_valid + 1) // 2)
+    for (_, row), cnt in zip(dedup.iterrows(), counts):
+        if cnt >= min_req:
+            return row, dedup
+
+    for (_, row), cnt in zip(dedup.iterrows(), counts):
+        if cnt > 0:
+            return row, dedup
+
+    return None, dedup
 
 
 # ---------------------------------------------------------------------------
@@ -481,33 +545,24 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
     
     if ac_df is not None and len(ac_df) > 0:
         ac_cols = [c for c in ac_df.columns if "Potenza AC" in c]
-        
-        # Deduplicate: keep only the last occurrence of each Ora value
-        if "Ora" in ac_df.columns:
-            ac_dedup = ac_df.drop_duplicates(subset=["Ora"], keep="last").copy()
-            ac_dedup["Ora_num"] = pd.to_numeric(ac_dedup["Ora"], errors="coerce")
-            ac_dedup = ac_dedup.sort_values("Ora_num", ascending=False)
-        else:
-            ac_dedup = ac_df.copy()
-        
-        # Search from highest Ora downward for a row with valid values
-        for _, row in ac_dedup.iterrows():
+        ac_row, ac_dedup = _pick_latest_valid_row(ac_df, ac_cols)
+        if ac_row is not None:
+            ora = ac_row.get("Ora", 0)
+            try:
+                ora = float(ora)
+            except Exception:
+                ora = 0.0
             valid_count = sum(
                 1 for c in ac_cols
-                if pd.notna(row.get(c)) and str(row.get(c)).strip().lower() not in ['x', '']
+                if pd.notna(ac_row.get(c)) and str(ac_row.get(c)).strip().lower() not in ('x', '')
             )
-            if valid_count > 10:
-                ac_row = row
-                ora = row.get("Ora", 0)
-                try: ora = float(ora)
-                except: ora = 0.0
-                logger.info(f"Found latest valid AC data at Ora={ora} ({valid_count} valid inverters)")
-                break
-
-        if ac_row is None:
+            logger.info(f"Found latest valid AC data at Ora={ora} ({valid_count} valid inverters)")
+        else:
             ac_row = ac_df.iloc[-1]
-            try: ora = float(ac_row.get("Ora", 0))
-            except: ora = 0.0
+            try:
+                ora = float(ac_row.get("Ora", 0))
+            except Exception:
+                ora = 0.0
             logger.warning(f"No valid AC row found, using last row (Ora={ora})")
 
         # Now figure out which specific inverters are offline in this row
@@ -568,63 +623,22 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
 
     # Get latest temp row (deduplicated by Ora)
     temp_row = None
+    temp_dedup = None
     if temp_df is not None and len(temp_df) > 0:
         temp_cols = [c for c in temp_df.columns if "Temperatura" in c]
-        if "Ora" in temp_df.columns:
-            temp_dedup = temp_df.drop_duplicates(subset=["Ora"], keep="last").copy()
-            temp_dedup["Ora_num"] = pd.to_numeric(temp_dedup["Ora"], errors="coerce")
-            temp_dedup = temp_dedup.sort_values("Ora_num", ascending=False)
-        else:
-            temp_dedup = temp_df.copy()
-        
-        for _, row in temp_dedup.iterrows():
-            temp_values = [row.get(c) for c in temp_cols]
-            non_nan_count = sum(1 for v in temp_values if v is not None and not pd.isna(v))
-            if non_nan_count > 30:
-                temp_row = row
-                break
-        if temp_row is None and len(temp_df) > 0:
-            temp_row = temp_df.iloc[-1]
+        temp_row, temp_dedup = _pick_latest_valid_row(temp_df, temp_cols)
 
     # Get latest DC row (deduplicated by Ora)
     dc_row = None
     if dc_df is not None and len(dc_df) > 0:
         dc_cols = [c for c in dc_df.columns if "Corrente DC" in c]
-        if "Ora" in dc_df.columns:
-            dc_dedup = dc_df.drop_duplicates(subset=["Ora"], keep="last").copy()
-            dc_dedup["Ora_num"] = pd.to_numeric(dc_dedup["Ora"], errors="coerce")
-            dc_dedup = dc_dedup.sort_values("Ora_num", ascending=False)
-        else:
-            dc_dedup = dc_df.copy()
-        
-        for _, row in dc_dedup.iterrows():
-            dc_values = [row.get(c) for c in dc_cols]
-            non_nan_count = sum(1 for v in dc_values if v is not None and not pd.isna(v))
-            if non_nan_count > 20:
-                dc_row = row
-                break
-        if dc_row is None and len(dc_df) > 0:
-            dc_row = dc_df.iloc[-1]
+        dc_row, _ = _pick_latest_valid_row(dc_df, dc_cols)
 
     # Get latest ISO row (deduplicated by Ora)
     iso_row = None
     if iso_df is not None and len(iso_df) > 0:
         iso_cols = [c for c in iso_df.columns if "Resistenza" in c]
-        if "Ora" in iso_df.columns:
-            iso_dedup = iso_df.drop_duplicates(subset=["Ora"], keep="last").copy()
-            iso_dedup["Ora_num"] = pd.to_numeric(iso_dedup["Ora"], errors="coerce")
-            iso_dedup = iso_dedup.sort_values("Ora_num", ascending=False)
-        else:
-            iso_dedup = iso_df.copy()
-        
-        for _, row in iso_dedup.iterrows():
-            iso_values = [row.get(c) for c in iso_cols]
-            non_nan_count = sum(1 for v in iso_values if v is not None and not pd.isna(v) and str(v).strip().lower() not in ['x',''])
-            if non_nan_count > 10:
-                iso_row = row
-                break
-        if iso_row is None and len(iso_df) > 0:
-            iso_row = iso_df.iloc[-1]
+        iso_row, _ = _pick_latest_valid_row(iso_df, iso_cols)
 
     # -------------------------------------------------------------------
     # NEW AC LOGIC (Dynamic POA + Plant Average)
@@ -713,15 +727,32 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
 
         # Temperature LED
         temp_col = f"Temperatura inverter (INV {inv_id}) [°C]"
-        temp_val = None
+        inv_comms_lost = (f"Potenza AC ({inv_label}) [W]" in latest_ac_missing)
+        temp_raw = None
         if temp_row is not None and temp_col in temp_row.index:
-            temp_val = temp_row[temp_col]
+            temp_raw = temp_row[temp_col]
 
-        if temp_val is None or pd.isna(temp_val):
+        # If a reporting (online) inverter lagged by 5 min, check up to 3 recent rows
+        if (temp_raw is None or pd.isna(temp_raw) or str(temp_raw).strip().lower() in ("x", "")) and not inv_comms_lost and temp_dedup is not None and temp_col in temp_dedup.columns:
+            recent_temp = temp_dedup[temp_dedup["Ora_num"] >= (ora - 0.15)].head(3)
+            for _, trow in recent_temp.iterrows():
+                cand = trow.get(temp_col)
+                if pd.notna(cand) and str(cand).strip().lower() not in ("x", ""):
+                    temp_raw = cand
+                    break
+
+        temp_val = None
+        if temp_raw is not None and not pd.isna(temp_raw) and str(temp_raw).strip().lower() not in ("x", ""):
+            try:
+                temp_val = float(str(temp_raw).replace(",", "."))
+            except (ValueError, TypeError):
+                temp_val = None
+
+        if temp_val is None:
             health["temp_v"] = None
             health["temp"] = "grey"
         else:
-            health["temp_v"] = float(temp_val)
+            health["temp_v"] = temp_val
             if temp_val > thresholds["temp"].get("red", 45.0):
                 health["temp"] = "red"
             elif temp_val > thresholds["temp"].get("yellow", 40.0):
@@ -848,6 +879,7 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
         else:
             worst = max(scores)
             health["overall_status"] = ["green", "yellow", "red"][worst]
+        health["status"] = health["overall_status"]
 
         # Also store raw values and metadata
         health["raw_pr"] = float(pr_val) if pr_val is not None else None
@@ -1383,40 +1415,25 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
     outage_alarm_id = "PLANT_OUTAGE"
 
     ac_cols = [c for c in ac_df.columns if "Potenza AC" in c] if ac_df is not None else []
-    ac_row = None
+    ac_row, _ = _pick_latest_valid_row(ac_df, ac_cols) if ac_cols else (None, None)
     ora = 0.0
     avg_ac_power = 0.0
-    if ac_df is not None and not ac_df.empty:
-        if "Ora" in ac_df.columns:
-            ac_dedup = ac_df.drop_duplicates(subset=["Ora"], keep="last").copy()
-            ac_dedup["Ora_num"] = pd.to_numeric(ac_dedup["Ora"], errors="coerce")
-            ac_dedup = ac_dedup.sort_values("Ora_num", ascending=False)
-        else:
-            ac_dedup = ac_df.copy()
+    if ac_row is not None:
+        try:
+            ora = float(ac_row.get("Ora", 0))
+        except Exception:
+            ora = 0.0
 
-        for _, row in ac_dedup.iterrows():
-            valid_count = sum(
-                1 for c in ac_cols
-                if pd.notna(row.get(c)) and str(row.get(c)).strip().lower() not in ['x', '']
-            )
-            if valid_count > 10:
-                ac_row = row
+        ac_valid_vals = []
+        for c in ac_cols:
+            val = ac_row.get(c)
+            if pd.notna(val) and str(val).strip().lower() not in ("x", ""):
                 try:
-                    ora = float(row.get("Ora", 0))
-                except:
-                    ora = 0.0
-
-                ac_valid_vals = []
-                for c in ac_cols:
-                    val = row.get(c)
-                    if pd.notna(val) and str(val).strip().lower() not in ['x', '']:
-                        try:
-                            ac_valid_vals.append(float(val))
-                        except:
-                            pass
-                if ac_valid_vals:
-                    avg_ac_power = sum(ac_valid_vals) / len(ac_valid_vals)
-                break
+                    ac_valid_vals.append(float(val))
+                except Exception:
+                    pass
+        if ac_valid_vals:
+            avg_ac_power = sum(ac_valid_vals) / len(ac_valid_vals)
 
     has_ac_data = (ac_row is not None and any(pd.notna(ac_row.get(c)) and str(ac_row.get(c)).strip().lower() not in ['x', ''] for c in ac_cols))
     is_daylight = (daylight_start + 0.5 <= ora <= actual_sunset - 0.5)
@@ -1614,6 +1631,98 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
     except Exception as e:
         logger.debug(f"Tracker alert check failed: {e}")
 
+    def _format_elapsed_duration(trip_time_str: str) -> str:
+        if not trip_time_str:
+            return ""
+        try:
+            if "T" in trip_time_str:
+                trip_dt = datetime.fromisoformat(trip_time_str)
+            else:
+                trip_dt = datetime.strptime(f"{date_str} {trip_time_str}", "%Y-%m-%d %H:%M")
+            duration_min = int(round((datetime.now() - trip_dt).total_seconds() / 60))
+            if duration_min <= 0:
+                return "appena rilevato"
+            if duration_min < 60:
+                return f"attivo da {duration_min} min"
+            hrs, mins = divmod(duration_min, 60)
+            return f"attivo da {hrs} h {mins} min" if mins > 0 else f"attivo da {hrs} h"
+        except Exception as e:
+            logger.error(f"Error calculating alarm duration: {e}")
+            return ""
+
+    # --- Substation / Cabin Offline Alarms (all 12 inverters of TX1/TX2/TX3 down) ---
+    CABIN_NAMES = {"TX1": "Cabina Est", "TX2": "Cabina Centro", "TX3": "Cabina Ovest"}
+    offline_cabins = set()
+    for tx in ("TX1", "TX2", "TX3"):
+        cabin_alarm_id = f"SUB_OFFLINE_{tx}"
+        checked_ids.add(cabin_alarm_id)
+
+        tx_invs = [f"{tx}-{i:02d}" for i in range(1, 13)]
+        tx_health = [inverter_health.get(f"INV {iid}", {}) for iid in tx_invs]
+        comms_lost_count = sum(1 for h in tx_health if h.get("comms_lost_flag"))
+        zero_power_count = sum(
+            1 for h in tx_health
+            if h.get("comms_lost_flag") or h.get("ac_v") is None or (isinstance(h.get("ac_v"), (int, float)) and h.get("ac_v") <= 50.0)
+        )
+
+        other_health = [inverter_health.get(f"INV {iid}", {}) for iid in INVERTER_IDS if not iid.startswith(tx)]
+        other_reporting = sum(1 for h in other_health if not h.get("comms_lost_flag") and h.get("ac_v") is not None)
+        other_producing = sum(1 for h in other_health if isinstance(h.get("ac_v"), (int, float)) and h.get("ac_v") > 500.0)
+
+        is_cabin_comms_offline = (comms_lost_count == 12 and other_reporting >= 6)
+        is_cabin_power_offline = (
+            zero_power_count == 12
+            and other_producing >= 6
+            and (daylight_start <= ora <= actual_sunset)
+            and (poa_val is not None and poa_val >= 50.0)
+            and current_grid_limit > 5.0
+        )
+
+        if is_cabin_comms_offline or is_cabin_power_offline:
+            offline_cabins.add(tx)
+            prev_cabin = prev_alarm_map.get(cabin_alarm_id)
+            trip_time = prev_cabin.get("trip_time", timestamp) if prev_cabin else timestamp
+            dur_label = _format_elapsed_duration(trip_time) or "appena rilevato"
+            if is_cabin_comms_offline:
+                cabin_msg = (
+                    f"Intera sottostazione {tx} ({CABIN_NAMES[tx]}) OFFLINE: 12/12 inverter senza comunicazione/telemetria "
+                    f"({dur_label}) — verificare interruttore MT cabina o datalogger."
+                )
+            else:
+                cabin_msg = (
+                    f"Intera sottostazione {tx} ({CABIN_NAMES[tx]}) FERMA: 0 kW su 12/12 inverter con impianto in produzione "
+                    f"({dur_label}) — probabile sgancio cabina MT."
+                )
+
+            if prev_cabin:
+                alarm = prev_cabin
+                alarm["inverter"] = f"CABINA {tx}"
+                alarm["type"] = "CABINA OFFLINE"
+                alarm["severity"] = "red"
+                alarm["message"] = cabin_msg
+            else:
+                alarm = {
+                    "id": cabin_alarm_id,
+                    "inverter": f"CABINA {tx}",
+                    "type": "CABINA OFFLINE",
+                    "severity": "red",
+                    "trip_time": trip_time,
+                    "message": cabin_msg,
+                }
+
+            if should_alert("plant_drop", "dashboard") or should_alert("inverter_trip", "dashboard"):
+                current_active.append(alarm)
+            if (should_alert("inverter_trip", "telegram") or should_alert("plant_drop", "telegram")) and should_send_tg(alarm):
+                fire_tg(alarm, "CABINA OFFLINE", f"🚨 *CABINA {tx} ({CABIN_NAMES[tx]}) OFFLINE*\n{cabin_msg}")
+        else:
+            if cabin_alarm_id in prev_alarm_map:
+                past_alarm = prev_alarm_map[cabin_alarm_id]
+                past_alarm["recovery_time"] = timestamp
+                historical_trail.append(past_alarm)
+                _tg_cooldown.pop(cabin_alarm_id, None)
+                if should_alert("recovery", "telegram"):
+                    add_tg_msg("RIPRISTINO", f"✅ CABINA {tx} ({CABIN_NAMES[tx]}) tornata online")
+
     # --- Per-Inverter Alarms ---
     thresh = settings.get("thresholds", DEFAULT_SETTINGS["thresholds"])
     pr_yellow_thresh = thresh["pr"].get("yellow", 75.0)
@@ -1621,6 +1730,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
 
     for inv_id in INVERTER_IDS:
         inv_label = f"INV {inv_id}"
+        inv_tx = inv_id.split("-")[0]
         h = inverter_health.get(inv_label, {})
 
         # --- 1. COMMS LOST ---
@@ -1629,26 +1739,43 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
         is_comms_lost = h.get("comms_lost_flag", False)
 
         if is_comms_lost:
+            is_day_prod = (
+                (daylight_start <= ora <= actual_sunset)
+                and ((poa_val is not None and poa_val >= 50.0) or avg_ac_power >= 1000.0)
+            )
+            if inv_tx in offline_cabins:
+                comms_sev = "grey"
+                comms_msg = f"Cabina {inv_tx} offline — nessun dato telemetrico per questo inverter."
+            elif is_day_prod:
+                comms_sev = "red"
+                comms_msg = "Comunicazione inverter persa durante produzione diurna — verificare inverter/Modbus."
+            else:
+                comms_sev = "grey"
+                comms_msg = "Missing data for this inverter."
+
             if comms_alarm_id in prev_alarm_map:
                 alarm = prev_alarm_map[comms_alarm_id]
+                alarm["severity"] = comms_sev
+                alarm["message"] = comms_msg
             else:
                 alarm = {
                     "id": comms_alarm_id,
                     "inverter": inv_label,
                     "type": "COMUNICAZIONE PERSA",
-                    "severity": "grey",
+                    "severity": comms_sev,
                     "trip_time": timestamp,
-                    "message": "Missing data for this inverter."
+                    "message": comms_msg
                 }
             if should_alert("comm_lost", "dashboard"):
                 current_active.append(alarm)
-            if should_alert("comm_lost", "telegram") and should_send_tg(alarm):
-                fire_tg(alarm, "COM. PERSA", f"⚠️ {inv_label} — nessun dato")
+            if comms_sev == "red" and should_alert("comm_lost", "telegram") and should_send_tg(alarm):
+                fire_tg(alarm, "COM. PERSA", f"⚠️ {inv_label} — {comms_msg}")
         else:
             if comms_alarm_id in prev_alarm_map:
                 prev_alarm = prev_alarm_map[comms_alarm_id]
                 prev_alarm["recovery_time"] = timestamp
                 historical_trail.append(prev_alarm)
+                _tg_cooldown.pop(comms_alarm_id, None)
                 if should_alert("recovery", "telegram") and prev_alarm.get("severity") == "red":
                     add_tg_msg("RIPRISTINO", f"✅ COMUNICAZIONE ({inv_label}) ripristinata")
 
@@ -1658,9 +1785,9 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
         pr_val = h.get("raw_pr")
         is_stabilized = h.get("is_stabilized", True)
 
-        # Suppress low PR alarms if the plant is curtailed by a grid limit (standard is 87.6%)
+        # Suppress low PR alarms if the plant is curtailed or the inverter is offline
         is_curtailed = current_grid_limit < 87.0
-        if pr_val is not None and is_stabilized and pr_val < pr_green_thresh and not is_curtailed:
+        if pr_val is not None and is_stabilized and pr_val < pr_green_thresh and not is_curtailed and not is_comms_lost:
             is_critical_pr = pr_val < pr_yellow_thresh
             pr_cat      = "crit_pr" if is_critical_pr else "low_pr"
             pr_severity = "red"    if is_critical_pr else "yellow"
@@ -1691,6 +1818,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
                 prev_alarm = prev_alarm_map[pr_alarm_id]
                 prev_alarm["recovery_time"] = timestamp
                 historical_trail.append(prev_alarm)
+                _tg_cooldown.pop(pr_alarm_id, None)
                 orig_cat = prev_alarm.get("pref_category", "low_pr")
                 orig_sev = prev_alarm.get("severity", "yellow")
                 if should_alert("recovery", "telegram") and should_alert(orig_cat, "telegram"):
@@ -1734,6 +1862,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
                 prev_alarm = prev_alarm_map[ac_alarm_id]
                 prev_alarm["recovery_time"] = timestamp
                 historical_trail.append(prev_alarm)
+                _tg_cooldown.pop(ac_alarm_id, None)
                 orig_cat = prev_alarm.get("pref_category", "ac_drop")
                 orig_sev = prev_alarm.get("severity", "yellow")
                 if should_alert("recovery", "telegram") and should_alert(orig_cat, "telegram"):
@@ -1776,6 +1905,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
                 prev_alarm = prev_alarm_map[temp_alarm_id]
                 prev_alarm["recovery_time"] = timestamp
                 historical_trail.append(prev_alarm)
+                _tg_cooldown.pop(temp_alarm_id, None)
                 orig_cat = prev_alarm.get("pref_category", "high_temp")
                 orig_sev = prev_alarm.get("severity", "yellow")
                 if should_alert("recovery", "telegram") and should_alert(orig_cat, "telegram"):
@@ -1838,6 +1968,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
                 prev_alarm = prev_alarm_map[iso_alarm_id]
                 prev_alarm["recovery_time"] = timestamp
                 historical_trail.append(prev_alarm)
+                _tg_cooldown.pop(iso_alarm_id, None)
                 if should_alert("recovery", "telegram"):
                     add_tg_msg("RIPRISTINO", f"✅ GUASTO ISOLAMENTO ({inv_label}) ripristinato")
 
@@ -1909,6 +2040,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
             past_alarm["recovery_time"] = timestamp
             historical_trail.append(past_alarm)
             checked_ids.add(past_alarm_id)
+            _tg_cooldown.pop(past_alarm_id, None)
             if should_alert("recovery", "telegram") and past_alarm.get("severity") == "red":
                 add_tg_msg("RIPRISTINO", f"✅ {past_alarm['type']} ({past_alarm['inverter']}) ripristinato")
 
