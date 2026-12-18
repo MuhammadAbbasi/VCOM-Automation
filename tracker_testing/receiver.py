@@ -257,7 +257,8 @@ def _send_group_telegram(msg: str):
 
 def handle_power_limit(payload):
     """Store the reading in db/power_limit.json, detect changes, alert on Telegram.
-    PPC limit = value all inverters follow (external command).
+    PPC limit = value all inverters follow; standard 87.6 %.  Another value on all
+    inverters = external curtailment (warning on start / change / end).
     Problem   = inverter not following it / no communication / stopped (needs a human now)."""
     now = datetime.now()
     try:
@@ -271,13 +272,24 @@ def handle_power_limit(payload):
     new = [p for k, p in cur_problems.items() if k not in prev_problems]
     resolved = [p for k, p in prev_problems.items() if k not in cur_problems]
     ppc_old, ppc_new = prev.get("ppc_limit_pct"), payload.get("ppc_limit_pct")
-    ppc_changed = prev and ppc_new is not None and ppc_old is not None and abs(ppc_new - ppc_old) >= 0.1
+    std = payload.get("standard_limit_pct", 87.6)
+    curt_old, curt_new = bool(prev.get("curtailment_active")), bool(payload.get("curtailment_active"))
+    curt_start = bool(prev) and curt_new and not curt_old
+    curt_end = bool(prev) and curt_old and not curt_new
+    ppc_changed = (bool(prev) and curt_old and curt_new and ppc_new is not None and ppc_old is not None
+                   and abs(ppc_new - ppc_old) >= 0.1)          # value changed during a curtailment
 
     events = state.get("events", [])
     ts = payload.get("timestamp") or now.isoformat(timespec="seconds")
+    if curt_start:
+        events.insert(0, {"time": ts, "level": "warning", "type": "curtailment_start",
+                          "text": f"Limitazione esterna attiva: {ppc_new:.1f}% (standard {std:.1f}%)"})
     if ppc_changed:
-        events.insert(0, {"time": ts, "level": "info", "type": "ppc_change",
-                          "text": f"Limite PPC cambiato {ppc_old:.1f}% → {ppc_new:.1f}% (comando esterno)"})
+        events.insert(0, {"time": ts, "level": "warning", "type": "curtailment_change",
+                          "text": f"Limitazione esterna cambiata {ppc_old:.1f}% → {ppc_new:.1f}% (standard {std:.1f}%)"})
+    if curt_end:
+        events.insert(0, {"time": ts, "level": "ok", "type": "curtailment_end",
+                          "text": f"Limite tornato allo standard {ppc_new:.1f}% (era {ppc_old:.1f}%)"})
     for p in new:
         events.insert(0, {"time": ts, "level": p.get("level"), "type": p.get("status"),
                           "text": f"{p.get('tx')} {p.get('inverter')}: {PL_STATUS_IT.get(p.get('status'), p.get('status'))} — {p.get('detail')}"})
@@ -306,7 +318,8 @@ def handle_power_limit(payload):
     ppc_txt = f"{ppc_new:.1f}%" if ppc_new is not None else "n/d"
     logging.info(f"[POWER LIMIT] PPC {ppc_txt} · {payload.get('total_active_power_kw')} kW · "
                  f"state {payload.get('state')} · new {len(new)} · resolved {len(resolved)}"
-                 + (" · PPC CHANGED" if ppc_changed else ""))
+                 + (" · CURTAILMENT START" if curt_start else "") + (" · CURTAILMENT END" if curt_end else "")
+                 + (" · CURTAILMENT CHANGED" if ppc_changed else ""))
 
     # Telegram (main group)
     lines = []
@@ -322,9 +335,13 @@ def handle_power_limit(payload):
     if remind:
         lines.append(f"⏰ <b>Promemoria — {len(crit_open)} problemi ancora aperti</b>")
         lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: {_html(p.get('detail'))}" for p in crit_open[:10]]
+    if curt_start:
+        lines.append(f"\n⚠️ <b>LIMITAZIONE ESTERNA ATTIVA</b>: <b>{ppc_new:.1f}%</b> (standard {std:.1f}%)\n"
+                     f"Comando PPC / gestore di rete — tutti gli inverter lo seguono, non è un guasto inverter")
     if ppc_changed:
-        lines.append(f"\nℹ️ <b>Limite PPC cambiato</b>: {ppc_old:.1f}% → <b>{ppc_new:.1f}%</b>\n"
-                     f"Comando esterno (PPC) — tutti gli inverter lo seguono")
+        lines.append(f"\n⚠️ <b>Limitazione esterna cambiata</b>: {ppc_old:.1f}% → <b>{ppc_new:.1f}%</b> (standard {std:.1f}%)")
+    if curt_end:
+        lines.append(f"\n✅ <b>Limite tornato allo standard</b>: <b>{ppc_new:.1f}%</b> (era {ppc_old:.1f}%)")
     if resolved:
         lines.append("\n✅ <b>Risolti</b>")
         lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: "
@@ -335,7 +352,7 @@ def handle_power_limit(payload):
         try:
             if _send_group_telegram("\n".join(lines).strip()):
                 logging.info(f"[POWER LIMIT] Telegram alert sent (new {len(new)}, resolved {len(resolved)}, "
-                             f"ppc_changed {bool(ppc_changed)}, reminder {remind})")
+                             f"curtailment start {curt_start} end {curt_end} change {ppc_changed}, reminder {remind})")
         except Exception as e:
             logging.error(f"[POWER LIMIT] Telegram send failed: {e}")
 
