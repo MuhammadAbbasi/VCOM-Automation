@@ -16,6 +16,7 @@ TOPIC_REQUEST = "telemetry/plant/sync/request"
 TOPIC_ACK = "telemetry/plant/sync/ack"
 TOPIC_HEARTBEAT = "telemetry/plant/heartbeat"
 TOPIC_POWER_LIMIT = "telemetry/plant/power_limit"   # Logger4000 Active Power Limit (PPC), every 15 min
+TOPIC_PLANT_LIVE = "telemetry/plant/live"           # Logger4000 AC power + string currents, every minute
 
 # Ensure log directory exists
 ROOT = Path(__file__).parent
@@ -67,7 +68,8 @@ def on_connect(client, userdata, flags, reason_code, properties):
         client.subscribe(TOPIC_REQUEST, qos=1)
         client.subscribe(TOPIC_HEARTBEAT, qos=0)
         client.subscribe(TOPIC_POWER_LIMIT, qos=1)
-        logging.info(f"Subscribed to: {TOPIC_REQUEST}, {TOPIC_HEARTBEAT} and {TOPIC_POWER_LIMIT}")
+        client.subscribe(TOPIC_PLANT_LIVE, qos=0)
+        logging.info(f"Subscribed to: {TOPIC_REQUEST}, {TOPIC_HEARTBEAT}, {TOPIC_POWER_LIMIT} and {TOPIC_PLANT_LIVE}")
     else:
         logging.error(f"Connection failed with code {reason_code}")
 
@@ -81,6 +83,8 @@ def on_message(client, userdata, msg):
             handle_sync_request(client, payload)
         elif msg.topic == TOPIC_POWER_LIMIT:
             handle_power_limit(payload)
+        elif msg.topic == TOPIC_PLANT_LIVE:
+            handle_plant_live(payload)
             
     except Exception as e:
         logging.error(f"Failed to process message on {msg.topic}: {e}")
@@ -220,6 +224,18 @@ def handle_sync_request(client, payload):
     client.publish(TOPIC_ACK, ack_payload, qos=1)
     logging.info(f"ACK sent to {site_id}")
     logging.info("-" * 30)
+
+
+# --- Live plant data (Logger4000 TX1-TX3, every minute) ---
+PLANT_LIVE_FILE = ROOT_DIR / "db" / "plant_live.json"     # latest reading only, read by /api/plant/live
+
+
+def handle_plant_live(payload):
+    """AC power, status and 24 string currents per inverter → db/plant_live.json (v2 map)."""
+    payload["received_at"] = datetime.now().isoformat(timespec="seconds")
+    tmp = PLANT_LIVE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(PLANT_LIVE_FILE)
 
 
 # --- Active Power Limit (Logger4000 TX1-TX3) ---

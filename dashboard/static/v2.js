@@ -146,16 +146,23 @@
       });
     }
 
+    // Map follows fullscreen on/off (size changes without a window resize on some browsers)
+    document.addEventListener("fullscreenchange", function () {
+      setTimeout(function () {
+        if (state.mapInstance) { state.mapInstance.measure(); state.mapInstance.apply(); }
+      }, 150);
+    });
+
     // Map Quick Zoom Buttons
     var mapZoomIn = document.getElementById("map-zoom-in");
     var mapZoomOut = document.getElementById("map-zoom-out");
     var mapZoomFit = document.getElementById("map-zoom-fit");
 
     if (mapZoomIn) mapZoomIn.addEventListener("click", function () {
-      if (state.mapInstance) state.mapInstance.zoom(1.35);
+      if (state.mapInstance) state.mapInstance.zoomTo(state.mapInstance.k * 1.35);
     });
     if (mapZoomOut) mapZoomOut.addEventListener("click", function () {
-      if (state.mapInstance) state.mapInstance.zoom(0.75);
+      if (state.mapInstance) state.mapInstance.zoomTo(state.mapInstance.k / 1.35);
     });
     if (mapZoomFit) mapZoomFit.addEventListener("click", function () {
       if (state.mapInstance) state.mapInstance.fitAll();
@@ -1484,7 +1491,7 @@
     if (!root) return;
 
     if (window.PlantMapSurveyed) {
-      state.mapInstance = new window.PlantMapSurveyed(root);
+      state.mapInstance = window.__plantMapSurveyed || new window.PlantMapSurveyed(root);
       
       // When map finishes initial draw, attach spot problem beacons
       setTimeout(function () {
@@ -1493,6 +1500,8 @@
     }
   }
 
+  window.__v2DrawBeacons = function () { drawMapSpotBeacons(); };   // redrawn after every map draw (plant_live_map.js)
+
   function drawMapSpotBeacons() {
     var m = state.mapInstance;
     if (!m || !m.svg || !state.surveyedState) return;
@@ -1500,11 +1509,12 @@
     var problems = state.surveyedState.problems || [];
     
     // Find or create beacon SVG layer
-    var beaconGroup = m.svg.querySelector(".svm-beacon-layer");
+    var host = m.scene || m.svg;
+    var beaconGroup = host.querySelector(".svm-beacon-layer");
     if (!beaconGroup) {
       beaconGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");
       beaconGroup.setAttribute("class", "svm-beacon-layer");
-      m.svg.appendChild(beaconGroup);
+      host.appendChild(beaconGroup);
     }
     beaconGroup.innerHTML = "";
 
@@ -1561,6 +1571,7 @@
         beaconGroup.appendChild(center);
       }
     });
+    if (window.PlantLive_scaleBeacons) window.PlantLive_scaleBeacons(m);
   }
 
   function flyToProblemSpot(p) {
@@ -2405,6 +2416,7 @@
           if (data.trackers) updateTrackerPanel(data.trackers, data);
           if (data.strings) updateStringPanel(data.strings, data.problems);
           updateActiveIssues(data.problems);
+          drawMapSpotBeacons();
         })
         .catch(function () {});
     }, 8000);

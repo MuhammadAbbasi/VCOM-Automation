@@ -251,3 +251,4 @@ test_download_string_dc.py
 # Logger4000 power-limit runtime state (written by tracker_testing/receiver.py)
 db/power_limit.json
 db/power_limit.tmp
+db/plant_live.json
