@@ -15,6 +15,7 @@ BROKER_IP = "localhost"  # Change to the broker's IP if not running locally
 TOPIC_REQUEST = "telemetry/plant/sync/request"
 TOPIC_ACK = "telemetry/plant/sync/ack"
 TOPIC_HEARTBEAT = "telemetry/plant/heartbeat"
+TOPIC_POWER_LIMIT = "telemetry/plant/power_limit"   # Logger4000 Active Power Limit (PPC), every 15 min
 
 # Ensure log directory exists
 ROOT = Path(__file__).parent
@@ -65,7 +66,8 @@ def on_connect(client, userdata, flags, reason_code, properties):
         logging.info("Connected to MQTT Broker successfully.")
         client.subscribe(TOPIC_REQUEST, qos=1)
         client.subscribe(TOPIC_HEARTBEAT, qos=0)
-        logging.info(f"Subscribed to: {TOPIC_REQUEST} and {TOPIC_HEARTBEAT}")
+        client.subscribe(TOPIC_POWER_LIMIT, qos=1)
+        logging.info(f"Subscribed to: {TOPIC_REQUEST}, {TOPIC_HEARTBEAT} and {TOPIC_POWER_LIMIT}")
     else:
         logging.error(f"Connection failed with code {reason_code}")
 
@@ -77,6 +79,8 @@ def on_message(client, userdata, msg):
             handle_heartbeat(payload)
         elif msg.topic == TOPIC_REQUEST:
             handle_sync_request(client, payload)
+        elif msg.topic == TOPIC_POWER_LIMIT:
+            handle_power_limit(payload)
             
     except Exception as e:
         logging.error(f"Failed to process message on {msg.topic}: {e}")
@@ -216,6 +220,124 @@ def handle_sync_request(client, payload):
     client.publish(TOPIC_ACK, ack_payload, qos=1)
     logging.info(f"ACK sent to {site_id}")
     logging.info("-" * 30)
+
+
+# --- Active Power Limit (Logger4000 TX1-TX3) ---
+POWER_LIMIT_FILE = ROOT_DIR / "db" / "power_limit.json"   # single file: latest reading + recent events
+POWER_LIMIT_MAX_EVENTS = 200
+POWER_LIMIT_REMIND_S = 2 * 3600                           # repeat open critical problems every 2 h
+
+PL_STATUS_IT = {
+    "not_following_ppc": "NON segue il limite PPC",
+    "comm_error": "errore di comunicazione",
+    "logger_unreachable": "Logger4000 non raggiungibile",
+    "stopped": "inverter fermo",
+    "low_power": "produzione bassa",
+}
+
+
+def _html(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _send_group_telegram(msg: str):
+    """Power-limit alerts go to the main group chat (telegram.chat_id)."""
+    import requests
+    settings_path = ROOT_DIR / "user_settings.json"
+    config = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
+    tg = config.get("telegram", {})
+    if not tg.get("enabled") or not tg.get("bot_token") or not tg.get("chat_id"):
+        logging.info("[POWER LIMIT] Telegram disabled / not configured — alert not sent")
+        return False
+    resp = requests.post(f"https://api.telegram.org/bot{tg['bot_token']}/sendMessage",
+                         json={"chat_id": tg["chat_id"], "text": msg, "parse_mode": "HTML"}, timeout=15)
+    resp.raise_for_status()
+    return True
+
+
+def handle_power_limit(payload):
+    """Store the reading in db/power_limit.json, detect changes, alert on Telegram.
+    PPC limit = value all inverters follow (external command).
+    Problem   = inverter not following it / no communication / stopped (needs a human now)."""
+    now = datetime.now()
+    try:
+        state = json.loads(POWER_LIMIT_FILE.read_text(encoding="utf-8")) if POWER_LIMIT_FILE.exists() else {}
+    except Exception:
+        state = {}
+    prev = state.get("latest") or {}
+    key = lambda p: f"{p.get('tx')}|{p.get('inverter')}|{p.get('status')}"
+    prev_problems = {key(p): p for p in prev.get("problems", [])}
+    cur_problems = {key(p): p for p in payload.get("problems", [])}
+    new = [p for k, p in cur_problems.items() if k not in prev_problems]
+    resolved = [p for k, p in prev_problems.items() if k not in cur_problems]
+    ppc_old, ppc_new = prev.get("ppc_limit_pct"), payload.get("ppc_limit_pct")
+    ppc_changed = prev and ppc_new is not None and ppc_old is not None and abs(ppc_new - ppc_old) >= 0.1
+
+    events = state.get("events", [])
+    ts = payload.get("timestamp") or now.isoformat(timespec="seconds")
+    if ppc_changed:
+        events.insert(0, {"time": ts, "level": "info", "type": "ppc_change",
+                          "text": f"Limite PPC cambiato {ppc_old:.1f}% → {ppc_new:.1f}% (comando esterno)"})
+    for p in new:
+        events.insert(0, {"time": ts, "level": p.get("level"), "type": p.get("status"),
+                          "text": f"{p.get('tx')} {p.get('inverter')}: {PL_STATUS_IT.get(p.get('status'), p.get('status'))} — {p.get('detail')}"})
+    for p in resolved:
+        events.insert(0, {"time": ts, "level": "ok", "type": "resolved",
+                          "text": f"{p.get('tx')} {p.get('inverter')}: risolto ({PL_STATUS_IT.get(p.get('status'), p.get('status'))})"})
+
+    crit_open = [p for p in cur_problems.values() if p.get("level") == "critical"]
+    last_rem = state.get("last_reminder")
+    remind = bool(crit_open) and not new and (
+        not last_rem or (now - datetime.fromisoformat(last_rem)).total_seconds() >= POWER_LIMIT_REMIND_S)
+
+    state.update(latest=payload, received_at=now.isoformat(timespec="seconds"),
+                 events=events[:POWER_LIMIT_MAX_EVENTS])
+    if new or remind:
+        state["last_reminder"] = now.isoformat(timespec="seconds")
+    elif not crit_open:
+        state.pop("last_reminder", None)
+    try:
+        tmp = POWER_LIMIT_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        tmp.replace(POWER_LIMIT_FILE)
+    except Exception as e:
+        logging.error(f"[POWER LIMIT] Failed to save {POWER_LIMIT_FILE.name}: {e}")
+
+    ppc_txt = f"{ppc_new:.1f}%" if ppc_new is not None else "n/d"
+    logging.info(f"[POWER LIMIT] PPC {ppc_txt} · {payload.get('total_active_power_kw')} kW · "
+                 f"state {payload.get('state')} · new {len(new)} · resolved {len(resolved)}"
+                 + (" · PPC CHANGED" if ppc_changed else ""))
+
+    # Telegram (main group)
+    lines = []
+    new_crit = [p for p in new if p.get("level") == "critical"]
+    new_warn = [p for p in new if p.get("level") != "critical"]
+    if new_crit:
+        lines.append("🚨 <b>LIMITAZIONE POTENZA — PROBLEMA</b>\n<b>Intervento immediato richiesto</b>\n")
+        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: "
+                  f"{_html(PL_STATUS_IT.get(p.get('status'), p.get('status')))}\n  {_html(p.get('detail'))}" for p in new_crit]
+    if new_warn:
+        lines.append("\n⚠️ <b>Avvisi</b>")
+        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: {_html(p.get('detail'))}" for p in new_warn]
+    if remind:
+        lines.append(f"⏰ <b>Promemoria — {len(crit_open)} problemi ancora aperti</b>")
+        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: {_html(p.get('detail'))}" for p in crit_open[:10]]
+    if ppc_changed:
+        lines.append(f"\nℹ️ <b>Limite PPC cambiato</b>: {ppc_old:.1f}% → <b>{ppc_new:.1f}%</b>\n"
+                     f"Comando esterno (PPC) — tutti gli inverter lo seguono")
+    if resolved:
+        lines.append("\n✅ <b>Risolti</b>")
+        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: "
+                  f"{_html(PL_STATUS_IT.get(p.get('status'), p.get('status')))}" for p in resolved]
+    if lines:
+        lines.append(f"\nLimite PPC attuale: <b>{ppc_txt}</b> · Potenza {payload.get('total_active_power_kw', 0):.0f} kW"
+                     f" · {_html(ts.replace('T', ' '))}")
+        try:
+            if _send_group_telegram("\n".join(lines).strip()):
+                logging.info(f"[POWER LIMIT] Telegram alert sent (new {len(new)}, resolved {len(resolved)}, "
+                             f"ppc_changed {bool(ppc_changed)}, reminder {remind})")
+        except Exception as e:
+            logging.error(f"[POWER LIMIT] Telegram send failed: {e}")
 
 
 # --- Main Initialization ---

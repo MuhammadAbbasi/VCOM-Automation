@@ -302,6 +302,7 @@ _FAULT_TYPE_ALIASES: dict[str, str] = {
     "CABINA OFFLINE":      "CABIN OFFLINE",
     "COMUNICAZIONE PERSA": "COMM LOST",
     "INVERTER SCATTATO":   "INVERTER TRIP",
+    "POTENZA AC CRITICA":  "INVERTER TRIP",
     "PR BASSO":            "LOW PR",
     "PR CRITICO":          "CRIT PR",
     "TEMPERATURA ALTA":    "HIGH TEMP",
@@ -596,7 +597,7 @@ def run():
 
     # 4. Update first_detected timestamps for newly seen faults
     for fault_id, fault in active_faults.items():
-        if fault_id not in state:
+        if fault_id not in state or state[fault_id].get("resolved"):
             state[fault_id] = {
                 "first_detected": now.isoformat(),
                 "type":           fault["type"],

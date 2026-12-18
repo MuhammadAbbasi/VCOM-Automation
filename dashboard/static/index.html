@@ -728,6 +728,12 @@
               <div class="settings-row"><label>DC Pomeriggio Verde <input type="number" id="cfg-dca-green"
                     step="0.1"></label><label>DC Pomeriggio Giallo <input type="number" id="cfg-dca-yellow"
                     step="0.1"></label></div>
+              <div class="settings-row"><label>Calo AC Critico (% sotto mediana) <input type="number" id="cfg-ac-drop-pct"
+                    min="5" max="94" step="1"></label><label>Passaggi Conferma AC (Telegram) <input type="number" id="cfg-ac-crit-passes"
+                    min="1" max="10" step="1"></label></div>
+              <div id="cfg-ac-drop-hint" style="font-size:0.72rem; color:var(--muted); margin:0.1rem 0 0.4rem 0;">
+                Allarme critico Telegram se Potenza AC &gt; 45% sotto la mediana (&lt; 55% della mediana) per 2 passaggi consecutivi.
+              </div>
             </div>
             <div class="settings-column">
               <h3>Colori Interfaccia</h3>
@@ -780,7 +786,7 @@
                     ALLARMI POTENZA AC</td>
                 </tr>
                 <tr>
-                  <td style="padding:0.75rem;"><i data-lucide="zap" class="icon" style="margin-right:0.5rem;color:var(--yellow);"></i> Avviso AC (Bassa Potenza)</td>
+                  <td style="padding:0.75rem;"><i data-lucide="zap" class="icon" style="margin-right:0.5rem;color:var(--yellow);"></i> Avviso / Critico AC (Potenza Ridotta)</td>
                   <td style="text-align:center;"><input type="checkbox" id="pref-ac-db"></td>
                   <td style="text-align:center;"><input type="checkbox" id="pref-ac-tg"></td>
                 </tr>
@@ -987,7 +993,8 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=v8_live_extraction_resilience" defer></script>
+  <script src="/static/app.js?v=v9_ac_alert_params" defer></script>
   <script src="/static/plant_map_surveyed.js?v=v9_scrollable_problems" defer></script>
+  <script src="/static/power_limit_panel.js?v=1" defer></script>
 </body>
 </html>

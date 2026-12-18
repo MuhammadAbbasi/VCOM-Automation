@@ -72,7 +72,9 @@ DEFAULT_SETTINGS = {
             "yellow": 1000.0
         },
         "min_downtime_minutes": 9,
-        "tracker_deviation": 5.0
+        "tracker_deviation": 5.0,
+        "ac_drop_below_pct": 45.0,
+        "ac_crit_passes": 2
     },
     "colors": {
         "green": "#10b981",
@@ -483,6 +485,16 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
         settings = DEFAULT_SETTINGS
     thresholds = settings.get("thresholds", DEFAULT_SETTINGS["thresholds"])
 
+    try:
+        ac_drop_below_pct = min(94.0, max(5.0, float(thresholds.get("ac_drop_below_pct", 45.0))))
+    except (ValueError, TypeError):
+        ac_drop_below_pct = 45.0
+    crit_ac_ratio_thresh = 1.0 - (ac_drop_below_pct / 100.0)
+    try:
+        req_ac_passes = min(10, max(1, int(round(float(thresholds.get("ac_crit_passes", 2))))))
+    except (ValueError, TypeError):
+        req_ac_passes = 2
+
     # Get latest Potenza attiva limit
     act_val = None
     if attiva_df is not None and not attiva_df.empty:
@@ -540,6 +552,7 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
     # We deduplicate by Ora (keep the LAST value for each slot), then
     # find the highest Ora that has real data.
     ac_row = None
+    ac_dedup = None
     ora = 0
     latest_ac_missing = set()
     
@@ -641,12 +654,27 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
         iso_row, _ = _pick_latest_valid_row(iso_df, iso_cols)
 
     # -------------------------------------------------------------------
-    # NEW AC LOGIC (Dynamic POA + Plant Average)
+    # NEW AC LOGIC (Dynamic POA + Peer Median & 2-Pass Critical Derating)
     # -------------------------------------------------------------------
     avg_ac_power = 0
+    peer_ac_ref = 0.0
     poa_val = 0
     ac_valid_vals = []
-    
+    sustained_crit_ac_invs = set()
+
+    def _ora_hhmm_to_min(o_val) -> int:
+        if pd.isna(o_val):
+            return 0
+        try:
+            f = float(o_val)
+            h = int(f)
+            m = int(round((f - h) * 100))
+            if m >= 60:
+                m = int(round((f - h) * 60))
+            return h * 60 + m
+        except Exception:
+            return 0
+
     if ac_row is not None:
         for c in ac_df.columns:
             if "Potenza AC" in c:
@@ -654,10 +682,57 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
                 if pd.notna(val) and str(val).strip().lower() not in ['x', '']:
                     try:
                         ac_valid_vals.append(float(val))
-                    except:
+                    except Exception:
                         pass
         if ac_valid_vals:
             avg_ac_power = sum(ac_valid_vals) / len(ac_valid_vals)
+            peer_ac_ref = float(np.median(ac_valid_vals))
+
+        # Verify multi-row persistence (< crit_ac_ratio_thresh peer median across recent active rows)
+        # so Watchdog recognizes req_ac_passes+ passes immediately even after a service restart.
+        if (
+            peer_ac_ref >= 20000.0
+            and daylight_start <= ora <= DAYLIGHT_END
+            and ac_dedup is not None
+            and not ac_dedup.empty
+        ):
+            try:
+                cur_min = _ora_hhmm_to_min(ora)
+                lookback_min = max(35, req_ac_passes * 18)
+                hist_rows = ac_dedup[
+                    ac_dedup["Ora_num"].notna() & (ac_dedup["Ora_num"] <= ora)
+                ].head(max(45, req_ac_passes * 25))
+                inv_ac_cols = [
+                    f"Potenza AC (INV {iid}) [W]" for iid in INVERTER_IDS
+                    if f"Potenza AC (INV {iid}) [W]" in hist_rows.columns
+                ]
+                if inv_ac_cols and not hist_rows.empty:
+                    ora_mins = hist_rows["Ora_num"].map(_ora_hhmm_to_min)
+                    win_rows = hist_rows[ora_mins >= (cur_min - lookback_min)].copy()
+                    if not win_rows.empty:
+                        num_ac = win_rows[inv_ac_cols].apply(pd.to_numeric, errors="coerce")
+                        row_meds = num_ac.median(axis=1)
+                        active_mask = row_meds >= 20000.0
+                        active_num = num_ac[active_mask]
+                        active_meds = row_meds[active_mask]
+                        active_mins = ora_mins.loc[active_num.index]
+                        for iid in INVERTER_IDS:
+                            col = f"Potenza AC (INV {iid}) [W]"
+                            if col not in active_num.columns:
+                                continue
+                            cur_v = pd.to_numeric(ac_row.get(col), errors="coerce")
+                            if pd.isna(cur_v) or cur_v >= peer_ac_ref * crit_ac_ratio_thresh or cur_v < peer_ac_ref * 0.05:
+                                continue
+                            if req_ac_passes <= 1:
+                                sustained_crit_ac_invs.add(iid)
+                                continue
+                            s_val = active_num[col]
+                            low_mask = s_val.notna() & (s_val >= active_meds * 0.05) & (s_val < active_meds * crit_ac_ratio_thresh)
+                            low_mins = active_mins[low_mask].tolist()
+                            if (len(low_mins) >= req_ac_passes and (max(low_mins) - min(low_mins)) >= (req_ac_passes - 1) * 10) or len(low_mins) >= (req_ac_passes + 1):
+                                sustained_crit_ac_invs.add(iid)
+            except Exception as e:
+                logger.warning(f"2-pass sustained AC persistence check failed: {e}")
             
     sensor_data = {}
     if irrad_df is not None and not irrad_df.empty:
@@ -809,32 +884,46 @@ def compute_latest_health(date_str: str, ac_df: pd.DataFrame, temp_df: pd.DataFr
             health["dc_total_a"] = None
             health["dc_current"] = "grey"
 
-        # AC Power LED
+        # AC Power LED (uses peer median reference so derated units do not pull down threshold)
         ac_col = f"Potenza AC (INV {inv_id}) [W]"
         val_raw = ac_row.get(ac_col) if ac_row is not None else None
-        
+        ref_ac = peer_ac_ref if peer_ac_ref > 0 else avg_ac_power
+
         try:
             ac_val = float(val_raw)
         except (ValueError, TypeError):
             ac_val = None
+
+        health["peer_ac_w"] = round(ref_ac, 1) if ref_ac > 0 else None
+        health["ac_ratio"] = round(ac_val / ref_ac, 3) if (ac_val is not None and not pd.isna(ac_val) and ref_ac > 0) else None
+        health["ac_sustained_2passes"] = (inv_id in sustained_crit_ac_invs)
+        health["ac_fault_kind"] = None
 
         if ac_val is None or pd.isna(ac_val):
             health["ac_v"] = None
             health["ac_power"] = "grey"
         else:
             health["ac_v"] = ac_val
-            if poa_val < 50 and avg_ac_power < 1000:
+            if poa_val < 50 and ref_ac < 1000:
                 health["ac_power"] = "green" if (daylight_start <= ora <= DAYLIGHT_END) else "grey"
             else:
-                if ac_val >= avg_ac_power * 0.85:
-                    health["ac_power"] = "green"
-                elif ac_val >= avg_ac_power * 0.05:
-                    health["ac_power"] = "yellow"
-                else:
+                if ac_val < ref_ac * 0.05:
                     if daylight_start <= ora <= DAYLIGHT_END:
-                        health["ac_power"] = "red"  # Effectively tripped (< 5% average)
+                        health["ac_power"] = "red"  # Effectively tripped (< 5% peer median)
+                        health["ac_fault_kind"] = "tripped"
                     else:
                         health["ac_power"] = "grey"  # Off-hours is OK
+                elif (daylight_start <= ora <= DAYLIGHT_END) and ref_ac >= 20000.0 and ac_val < ref_ac * crit_ac_ratio_thresh:
+                    health["ac_power"] = "red"  # Severely derated / power-capped (< crit_ac_ratio_thresh peer median)
+                    health["ac_fault_kind"] = "derated"
+                elif ac_val < ref_ac * 0.85:
+                    if daylight_start <= ora <= DAYLIGHT_END:
+                        health["ac_power"] = "yellow"
+                        health["ac_fault_kind"] = "low"
+                    else:
+                        health["ac_power"] = "grey"
+                else:
+                    health["ac_power"] = "green"
 
         if ac_col in latest_ac_missing:
             health["comms_lost_flag"] = True
@@ -1098,8 +1187,15 @@ def format_duration(minutes):
 def compute_macro_health(inverter_health: dict, daylight_start: float = 7.0, ac_df: pd.DataFrame = None) -> dict:
     """Compute plant-wide health summary."""
     total = len(inverter_health)
-    online = sum(1 for h in inverter_health.values() if h["ac_power"] in ["green", "yellow"])
-    tripped = sum(1 for h in inverter_health.values() if h["ac_power"] == "red")
+    online = sum(
+        1 for h in inverter_health.values()
+        if h["ac_power"] in ["green", "yellow"]
+        or (h["ac_power"] == "red" and h.get("ac_fault_kind") == "derated")
+    )
+    tripped = sum(
+        1 for h in inverter_health.values()
+        if h["ac_power"] == "red" and h.get("ac_fault_kind") != "derated"
+    )
     comms_lost = sum(1 for h in inverter_health.values() if h["ac_power"] == "grey")
     no_state = sum(1 for h in inverter_health.values() if h["ac_power"] == "no_state")
 
@@ -1345,13 +1441,13 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
             return True
 
     def fire_tg(alarm: dict, category: str, line: str) -> None:
-        """Queue a Telegram line and stamp the alarm with the send time."""
+        """Queue a Telegram line and stamp the alarm with the send time only when actually queued."""
         severity = alarm.get("severity", "yellow")
         if severity == "red" or "GRID" in category:
             add_tg_msg(category, line)
-
-        alarm["last_tg_sent"] = timestamp
-        _tg_cooldown[alarm.get("id", "")] = timestamp
+            alarm["last_tg_sent"] = timestamp
+            alarm["last_tg_severity"] = severity
+            _tg_cooldown[alarm.get("id", "")] = timestamp
 
     # Track ALL evaluated IDs to prevent filtered alerts from leaking back in via cleanup loop
     checked_ids = set()
@@ -1795,9 +1891,14 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
 
             if pr_alarm_id in prev_alarm_map:
                 alarm = prev_alarm_map[pr_alarm_id]
+                prev_sev = alarm.get("severity", "yellow")
                 alarm["severity"] = pr_severity
                 alarm["type"]     = pr_type
                 alarm["message"]  = f"PR al {pr_val:.1f}% (Soglia: {pr_yellow_thresh}%)"
+                alarm["pref_category"] = pr_cat
+                if prev_sev != "red" and pr_severity == "red":
+                    alarm.pop("last_tg_sent", None)
+                    _tg_cooldown.pop(pr_alarm_id, None)
             else:
                 alarm = {
                     "id": pr_alarm_id,
@@ -1836,13 +1937,59 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
         ac_is_stabilized = h.get("is_stabilized", True)
 
         if ac_status in ["red", "yellow"] and ac_is_stabilized:
-            ac_cat  = "inverter_trip" if ac_status == "red" else "ac_drop"
-            ac_type = "INVERTER SCATTATO" if ac_status == "red" else "POTENZA AC BASSA"
-            ac_msg  = "Produzione <5% della media impianto — probabilmente scattato." if ac_status == "red" else "Potenza significativamente sotto la media impianto."
+            ac_fault_kind = h.get("ac_fault_kind")
+            ac_val = h.get("ac_v")
+            peer_w = h.get("peer_ac_w")
+            ac_ratio = h.get("ac_ratio")
+            pr_val_ac = h.get("raw_pr")
+            sustained_2p = bool(h.get("ac_sustained_2passes"))
+
+            if ac_status == "red" and ac_fault_kind == "tripped":
+                ac_cat  = "inverter_trip"
+                ac_type = "INVERTER SCATTATO"
+                ac_msg  = (
+                    f"Produzione <5% della mediana impianto ({(ac_val or 0)/1000:.1f} kW vs {(peer_w or 0)/1000:.1f} kW) — probabilmente scattato."
+                    if peer_w else "Produzione <5% della media impianto — probabilmente scattato."
+                )
+            elif ac_status == "red":
+                ac_cat  = "ac_drop"
+                ac_type = "POTENZA AC CRITICA"
+                pct = int(round((ac_ratio or 0) * 100))
+                ac_msg  = f"Potenza AC bloccata/ridotta a {(ac_val or 0)/1000:.1f} kW vs {(peer_w or 0)/1000:.1f} kW mediana impianto ({pct}%)."
+            else:
+                ac_cat  = "ac_drop"
+                ac_type = "POTENZA AC BASSA"
+                if ac_ratio is not None and peer_w:
+                    pct = int(round(ac_ratio * 100))
+                    ac_msg = f"Potenza sotto la mediana impianto ({(ac_val or 0)/1000:.1f} kW vs {(peer_w or 0)/1000:.1f} kW, {pct}%)."
+                else:
+                    ac_msg = "Potenza significativamente sotto la media impianto."
+
+            try:
+                req_ac_passes = min(10, max(1, int(round(float(settings.get("thresholds", {}).get("ac_crit_passes", 2))))))
+            except (ValueError, TypeError):
+                req_ac_passes = 2
 
             if ac_alarm_id in prev_alarm_map:
                 alarm = prev_alarm_map[ac_alarm_id]
+                prev_sev = alarm.get("severity", "yellow")
+                prev_passes = int(alarm.get("crit_passes", 0))
+                alarm["severity"] = ac_status
+                alarm["type"] = ac_type
+                alarm["message"] = ac_msg
+                alarm["pref_category"] = ac_cat
+                if ac_status == "red":
+                    crit_passes = prev_passes + 1
+                    if sustained_2p:
+                        crit_passes = max(crit_passes, req_ac_passes)
+                    alarm["crit_passes"] = crit_passes
+                    if prev_sev != "red" or alarm.get("last_tg_severity") != "red":
+                        alarm.pop("last_tg_sent", None)
+                        _tg_cooldown.pop(ac_alarm_id, None)
+                else:
+                    alarm["crit_passes"] = 0
             else:
+                init_passes = (req_ac_passes if sustained_2p else 1) if ac_status == "red" else 0
                 alarm = {
                     "id": ac_alarm_id,
                     "inverter": inv_label,
@@ -1850,13 +1997,25 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
                     "severity": ac_status,
                     "trip_time": timestamp,
                     "message": ac_msg,
-                    "pref_category": ac_cat
+                    "pref_category": ac_cat,
+                    "crit_passes": init_passes,
                 }
             if should_alert(ac_cat, "dashboard"):
                 current_active.append(alarm)
-            if should_alert(ac_cat, "telegram") and should_send_tg(alarm):
-                icon = "🔴" if ac_status == "red" else "🟡"
-                fire_tg(alarm, ac_type, f"{icon} {inv_label}")
+
+            ready_for_tg = (ac_status == "red") and (
+                ac_fault_kind == "tripped" or alarm.get("crit_passes", 0) >= req_ac_passes
+            )
+            if ready_for_tg and should_alert(ac_cat, "telegram") and should_send_tg(alarm):
+                if ac_fault_kind == "derated":
+                    pct = int(round((ac_ratio or 0) * 100))
+                    tg_line = (
+                        f"🔴 *{inv_label}* — *{(ac_val or 0)/1000:.1f} kW* vs *{(peer_w or 0)/1000:.1f} kW* mediana (*{pct}%*)"
+                        + (f" | PR *{pr_val_ac:.0f}%*" if pr_val_ac is not None else "")
+                    )
+                else:
+                    tg_line = f"🔴 *{inv_label}* — *{(ac_val or 0)/1000:.1f} kW* (<5% mediana, scattato)"
+                fire_tg(alarm, ac_type, tg_line)
         else:
             if ac_alarm_id in prev_alarm_map:
                 prev_alarm = prev_alarm_map[ac_alarm_id]
@@ -1882,9 +2041,14 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
 
             if temp_alarm_id in prev_alarm_map:
                 alarm = prev_alarm_map[temp_alarm_id]
+                prev_sev = alarm.get("severity", "yellow")
                 alarm["severity"] = temp_status
                 alarm["type"]     = temp_type
                 alarm["message"]  = f"Temperatura {'critica' if temp_status == 'red' else 'alta'}: {temp_val}°C"
+                alarm["pref_category"] = temp_cat
+                if prev_sev != "red" and temp_status == "red":
+                    alarm.pop("last_tg_sent", None)
+                    _tg_cooldown.pop(temp_alarm_id, None)
             else:
                 alarm = {
                     "id": temp_alarm_id,

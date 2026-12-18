@@ -48,6 +48,12 @@ try:
 except ImportError:
     plant_map_router = None
 
+# Import Logger4000 Active Power Limit (PPC) routes
+try:
+    from dashboard.power_limit_routes import router as power_limit_router
+except ImportError:
+    power_limit_router = None
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -133,6 +139,8 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 # Include plant map routes
 if plant_map_router:
     app.include_router(plant_map_router)
+if power_limit_router:
+    app.include_router(power_limit_router)
 
 @app.middleware("http")
 async def add_security_headers(request, call_next):
@@ -483,6 +491,7 @@ async def get_trackers(_: None = Depends(require_auth)):
     return await asyncio.to_thread(get_all_tracker_status)
 
 
+@app.get("/api/settings")
 @app.get("/api/status")
 async def get_settings(_: None = Depends(require_auth)):
     from processor_watchdog_final import load_user_settings
@@ -497,22 +506,59 @@ async def get_link_status(_: None = Depends(require_auth)):
     return JSONResponse({"status": "offline", "message": "No heartbeat received yet."})
 
 
+def _deep_merge_dicts(base: dict, patch: dict) -> dict:
+    """Recursively merge partial settings patch onto base settings without dropping sibling keys."""
+    out = dict(base)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dicts(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
 @app.post("/api/settings")
 async def update_settings(request: Request, background_tasks: BackgroundTasks, _: None = Depends(require_auth)):
     try:
-        new_settings = await request.json()
-        
+        from processor_watchdog_final import load_user_settings
+        patch = await request.json()
+        if not isinstance(patch, dict):
+            return JSONResponse({"status": "error", "message": "Invalid settings payload."}, status_code=400)
+
+        current = load_user_settings()
+        merged = _deep_merge_dicts(current, patch)
+
+        th = merged.get("thresholds")
+        if isinstance(th, dict):
+            if "ac_drop_below_pct" in th:
+                try:
+                    th["ac_drop_below_pct"] = round(min(94.0, max(5.0, float(th["ac_drop_below_pct"]))), 1)
+                except (ValueError, TypeError):
+                    th["ac_drop_below_pct"] = 45.0
+            if "ac_crit_passes" in th:
+                try:
+                    th["ac_crit_passes"] = min(10, max(1, int(round(float(th["ac_crit_passes"])))))
+                except (ValueError, TypeError):
+                    th["ac_crit_passes"] = 2
+
+        with open(USER_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=4)
+
         # Define the background work
         async def apply_changes(settings: dict):
             try:
-                # 1. Save to disk
-                with open(USER_SETTINGS_PATH, "w", encoding="utf-8") as f:
-                    json.dump(settings, f, indent=4)
-                
-                # 2. Broadcast to clients
+                # 1. Broadcast to clients
                 await manager.broadcast({"type": "config_update", "data": settings})
-                
-                # 3. Rescan
+
+                # 2. Signal Watchdog daemon to re-evaluate with updated user_settings.json
+                try:
+                    trigger_path = DATA_DIR / "extraction.trigger"
+                    with open(trigger_path, "w", encoding="utf-8") as tf:
+                        tf.write(datetime.now().isoformat())
+                except Exception as te:
+                    print(f"[!] Watchdog trigger touch failed: {te}")
+
+                # 3. Immediate rescan inside dashboard process
                 today = datetime.now().strftime("%Y-%m-%d")
                 loop = asyncio.get_event_loop()
                 await loop.run_in_executor(None, analyze_site, today)
@@ -520,9 +566,9 @@ async def update_settings(request: Request, background_tasks: BackgroundTasks, _
                 print(f"[!] Background settings error: {e}")
 
         # Queue the work and return immediately
-        background_tasks.add_task(apply_changes, new_settings)
-        return JSONResponse({"status": "success"})
-        
+        background_tasks.add_task(apply_changes, merged)
+        return JSONResponse({"status": "success", "settings": merged})
+
     except Exception as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
 

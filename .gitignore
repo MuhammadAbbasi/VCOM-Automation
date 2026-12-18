@@ -248,3 +248,4 @@ run_monitor.pid
 _claude_check.py
 test_download_string_dc.py
 
+db/power_limit.tmp)  

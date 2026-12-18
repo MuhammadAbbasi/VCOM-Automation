@@ -33,7 +33,8 @@
     // DC Telemetry Views (String view is DEFAULT)
     modalDcView: "string",    // 'string' (default) | 'mppt'
     deckDcView: "string",     // 'string' (default) | 'mppt'
-    tooltipDcView: "string"   // 'string' (default) | 'mppt'
+    tooltipDcView: "string",  // 'string' (default) | 'mppt'
+    userSettings: null
   };
 
   // 36 Inverters in order
@@ -105,6 +106,31 @@
     if (btnPause) {
       btnPause.addEventListener("click", function () {
         toggleKioskPause();
+      });
+    }
+
+    // AC Alert Settings Modal
+    var btnSettings = document.getElementById("noc-btn-settings");
+    if (btnSettings) {
+      btnSettings.addEventListener("click", function () {
+        openNocSettingsModal();
+      });
+    }
+    var btnSaveV2 = document.getElementById("v2-btn-save-settings");
+    if (btnSaveV2) {
+      btnSaveV2.addEventListener("click", saveNocSettings);
+    }
+    ["v2-cfg-ac-drop-pct", "v2-cfg-ac-crit-passes", "v2-cfg-ac-tg"].forEach(function (id) {
+      var inp = document.getElementById(id);
+      if (inp) {
+        inp.addEventListener("input", updateV2AcPreview);
+        inp.addEventListener("change", updateV2AcPreview);
+      }
+    });
+    var settingsOverlay = document.getElementById("noc-settings-modal");
+    if (settingsOverlay) {
+      settingsOverlay.addEventListener("click", function (ev) {
+        if (ev.target === settingsOverlay) closeNocSettingsModal();
       });
     }
 
@@ -432,13 +458,112 @@
     return lines.join("\n");
   }
 
+  function escHtml(str) {
+    if (str == null) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function getInverterDataById(invId) {
+    var invs = state.surveyedState && state.surveyedState.inverters;
+    if (!invs || !invId) return {};
+    var normId = invId.replace("TX1-", "TX1-INV").replace("TX2-", "TX2-INV").replace("TX3-", "TX3-INV");
+    return invs[invId] || invs[normId] || invs[invId.replace("TX", "TX-INV")] || {};
+  }
+
+  function doesReasonMatchMetric(reason, focusMetric) {
+    if (!reason || !focusMetric) return false;
+    var t = reason.type || "";
+    var title = reason.title || "";
+    if (focusMetric === "dc") {
+      return t === "dc" || t === "mppt_open" || t === "mppt_loss" || t === "string_obs" || (t === "problem" && /DC|MPPT|STR/i.test(title));
+    }
+    if (focusMetric === "ac") {
+      return t === "ac" || (t === "problem" && /\bAC\b|POTENZA/i.test(title));
+    }
+    if (focusMetric === "pr") {
+      return t === "pr" || (t === "problem" && /\bPR\b/i.test(title));
+    }
+    if (focusMetric === "temp") {
+      return t === "temp" || (t === "problem" && /TEMP/i.test(title));
+    }
+    if (focusMetric === "iso") {
+      return t === "iso" || (t === "problem" && /ISO/i.test(title));
+    }
+    return false;
+  }
+
+  function buildTooltipErrorBannerHtml(invId, invData, focusMetric) {
+    var reasons = getInverterWarningReasons(invId, invData).slice();
+    if (!reasons.length) {
+      return { html: "", hasCrit: false, hasWarn: false, count: 0 };
+    }
+
+    reasons.sort(function (a, b) {
+      var aMatch = doesReasonMatchMetric(a, focusMetric) ? 1 : 0;
+      var bMatch = doesReasonMatchMetric(b, focusMetric) ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      var aSev = a.severity === "red" ? 0 : 1;
+      var bSev = b.severity === "red" ? 0 : 1;
+      return aSev - bSev;
+    });
+
+    var hasCrit = reasons.some(function (r) { return r.severity === "red"; });
+    var hasWarn = reasons.some(function (r) { return r.severity === "yellow"; });
+    var shown = reasons.slice(0, 4);
+    var extra = reasons.length - shown.length;
+
+    var cardsHtml = shown.map(function (r) {
+      var boxCls = r.severity === "red" ? "crit" : "warn";
+      var iconName = r.icon || (r.severity === "red" ? "alert-octagon" : "alert-triangle");
+      return '<div class="dc-tt-alert-box ' + boxCls + '">' +
+        '<div class="dc-tt-alert-title">' +
+          '<i data-lucide="' + escHtml(iconName) + '" style="width:13px; height:13px; flex-shrink:0;"></i>' +
+          '<span>' + escHtml(r.title) + '</span>' +
+        '</div>' +
+        (r.desc ? '<div class="dc-tt-alert-desc">' + escHtml(r.desc) + '</div>' : '') +
+      '</div>';
+    }).join("");
+
+    if (extra > 0) {
+      cardsHtml += '<div class="dc-tt-alert-more">+' + extra + ' altri avvisi attivi &mdash; clicca sull\'inverter per tutti i dettagli</div>';
+    }
+
+    return {
+      html: '<div class="dc-tt-alerts">' + cardsHtml + '</div>',
+      hasCrit: hasCrit,
+      hasWarn: hasWarn,
+      count: reasons.length
+    };
+  }
+
   var dcTipHideTimer = null;
+  var dcTipHideFinishTimer = null;
+  var activeTipInvId = null;
+  var activeTipMetric = "dc";
 
   function showDcStringsTooltip(e, invId) {
+    showInverterTooltip(e, invId, "dc");
+  }
+
+  function showInverterTooltip(e, invId, focusMetric) {
     if (dcTipHideTimer) {
       clearTimeout(dcTipHideTimer);
       dcTipHideTimer = null;
     }
+    if (dcTipHideFinishTimer) {
+      clearTimeout(dcTipHideFinishTimer);
+      dcTipHideFinishTimer = null;
+    }
+
+    var metric = focusMetric || "dc";
+    activeTipInvId = invId;
+    activeTipMetric = metric;
+
     var tip = document.getElementById("dc-string-tooltip");
     if (!tip) {
       tip = document.createElement("div");
@@ -452,104 +577,174 @@
         clearTimeout(dcTipHideTimer);
         dcTipHideTimer = null;
       }
+      if (dcTipHideFinishTimer) {
+        clearTimeout(dcTipHideFinishTimer);
+        dcTipHideFinishTimer = null;
+      }
     };
     tip.onmouseleave = function () {
       scheduleHideDcStringsTooltip();
     };
 
-    var dc = getInverterDcTelemetry(invId);
-    var avgStr = dc.avgDcA != null ? dc.avgDcA.toFixed(1) + " A" : "--";
-    var totStr = dc.totalDcA != null ? dc.totalDcA.toFixed(1) + " A" : "--";
-    var viewMode = state.tooltipDcView || "string";
+    var invData = getInverterDataById(invId);
+    var alertInfo = buildTooltipErrorBannerHtml(invId, invData, metric);
+    var isOffline = !!invData.comms_lost;
+    var hasCrit = isOffline || alertInfo.hasCrit || invData.status === "red";
+    var hasWarn = !hasCrit && (alertInfo.hasWarn || invData.status === "yellow");
 
-    var contentHtml = "";
+    tip.classList.remove("has-crit", "has-warn");
+    if (hasCrit) {
+      tip.classList.add("has-crit");
+    } else if (hasWarn) {
+      tip.classList.add("has-warn");
+    }
 
-    if (viewMode === "string") {
-      // High-precision physical string view (DEFAULT)
-      if (dc.strings && dc.strings.length > 0) {
-        contentHtml = '<div class="dc-tt-str-grid">' +
-          dc.strings.map(function (s) {
-            var sVal = s.is_reserve ? "0.0 A" : (s.current != null ? s.current.toFixed(1) + " A" : "--");
-            var sLabel = s.is_reserve ? "R" : s.string_code;
-            var inpBadge = (s.mppt < 10 ? "0" + s.mppt : s.mppt) + s.input_letter;
-            var cls = (s.is_reserve || s.status === "offline") ? "grey" : (s.status === "disconnected" ? "crit" : (s.status === "under_observation" ? "warn" : ""));
-            var valCls = cls;
-            var ratioStr = (s.ratio != null && !s.is_reserve) ? (" (" + (s.ratio >= 1 ? "+" : "") + Math.round((s.ratio - 1) * 100) + "%)") : "";
-            var titleText = (s.is_reserve ? "Ingresso Riserva non cablato" : ("Stringa " + s.string_code)) +
-              " [" + inpBadge + "]\n• Corrente: " + sVal +
-              (s.inverter_avg != null && !s.is_reserve ? "\n• Media Inverter: " + s.inverter_avg.toFixed(1) + " A" + ratioStr : "") +
-              (s.diagnosis ? "\n• Diagnosi: " + s.diagnosis : "");
+    if (metric === "dc") {
+      var dc = getInverterDcTelemetry(invId);
+      var avgStr = dc.avgDcA != null ? dc.avgDcA.toFixed(1) + " A" : "--";
+      var totStr = dc.totalDcA != null ? dc.totalDcA.toFixed(1) + " A" : "--";
+      var viewMode = state.tooltipDcView || "string";
+      var contentHtml = "";
 
-            return '<div class="dc-tt-str-item ' + cls + '" title="' + titleText + '">' +
-              '<div class="dc-tt-str-badge"><span class="code">' + sLabel + '</span><span class="inp">' + inpBadge + '</span></div>' +
-              '<span class="dc-tt-str-val ' + valCls + '">' + sVal + '</span>' +
-            '</div>';
-          }).join('') +
-        '</div>';
-      } else if (dc.mppts && dc.mppts.length > 0) {
-        // Fallback: extract strings from MPPT items
-        var allStrs = [];
-        dc.mppts.forEach(function (m) {
-          if (m.strings) allStrs = allStrs.concat(m.strings);
-        });
-        if (allStrs.length > 0) {
+      if (viewMode === "string") {
+        // High-precision physical string view (DEFAULT)
+        if (dc.strings && dc.strings.length > 0) {
           contentHtml = '<div class="dc-tt-str-grid">' +
-            allStrs.map(function (s) {
-              var sVal = s.perStringA != null ? s.perStringA.toFixed(1) + " A" : "--";
-              var sLabel = s.code || s.label.replace("STR ", "S");
-              var cls = s.status === "red" ? "crit" : (s.status === "yellow" ? "warn" : "");
-              return '<div class="dc-tt-str-item ' + cls + '" title="' + s.label + ': ' + sVal + '">' +
-                '<div class="dc-tt-str-badge"><span class="code">' + sLabel + '</span></div>' +
-                '<span class="dc-tt-str-val ' + cls + '">' + sVal + '</span>' +
+            dc.strings.map(function (s) {
+              var sVal = s.is_reserve ? "0.0 A" : (s.current != null ? s.current.toFixed(1) + " A" : "--");
+              var sLabel = s.is_reserve ? "R" : s.string_code;
+              var inpBadge = (s.mppt < 10 ? "0" + s.mppt : s.mppt) + s.input_letter;
+              var cls = (s.is_reserve || s.status === "offline") ? "grey" : (s.status === "disconnected" ? "crit" : (s.status === "under_observation" ? "warn" : ""));
+              return '<div class="dc-tt-str-item ' + cls + '">' +
+                '<div class="dc-tt-str-badge"><span class="code">' + escHtml(sLabel) + '</span><span class="inp">' + escHtml(inpBadge) + '</span></div>' +
+                '<span class="dc-tt-str-val ' + cls + '">' + escHtml(sVal) + '</span>' +
               '</div>';
             }).join('') +
           '</div>';
+        } else if (dc.mppts && dc.mppts.length > 0) {
+          // Fallback: extract strings from MPPT items
+          var allStrs = [];
+          dc.mppts.forEach(function (m) {
+            if (m.strings) allStrs = allStrs.concat(m.strings);
+          });
+          if (allStrs.length > 0) {
+            contentHtml = '<div class="dc-tt-str-grid">' +
+              allStrs.map(function (s) {
+                var sVal = s.perStringA != null ? s.perStringA.toFixed(1) + " A" : "--";
+                var sLabel = s.code || s.label.replace("STR ", "S");
+                var cls = s.status === "red" ? "crit" : (s.status === "yellow" ? "warn" : "");
+                return '<div class="dc-tt-str-item ' + cls + '">' +
+                  '<div class="dc-tt-str-badge"><span class="code">' + escHtml(sLabel) + '</span></div>' +
+                  '<span class="dc-tt-str-val ' + cls + '">' + escHtml(sVal) + '</span>' +
+                '</div>';
+              }).join('') +
+            '</div>';
+          } else {
+            contentHtml = '<div style="font-size:0.75rem; color:var(--text-secondary); text-align:center; padding:0.5rem;">Caricamento dettaglio stringhe in corso...</div>';
+          }
         } else {
           contentHtml = '<div style="font-size:0.75rem; color:var(--text-secondary); text-align:center; padding:0.5rem;">Caricamento dettaglio stringhe in corso...</div>';
         }
       } else {
-        contentHtml = '<div style="font-size:0.75rem; color:var(--text-secondary); text-align:center; padding:0.5rem;">Caricamento dettaglio stringhe in corso...</div>';
+        // 12 MPPT Channel View
+        if (dc.mppts && dc.mppts.length > 0) {
+          contentHtml = '<div class="dc-tt-grid">' +
+            dc.mppts.map(function (m) {
+              var valStr = m.v != null ? m.v.toFixed(1) + " A" : "--";
+              var strShort = m.strings.map(function (s) {
+                var sLabel = s.isReserve ? "R" : (s.code ? s.code : s.label.replace("STR ", "S"));
+                var sVal = s.isReserve ? "0A" : (s.perStringA != null ? s.perStringA.toFixed(1) + "A" : "--");
+                return sLabel + ":" + sVal;
+              }).join("  ");
+              var cls = m.status === "red" ? "crit" : (m.status === "yellow" ? "warn" : "");
+              return '<div class="dc-tt-item ' + cls + '">' +
+                '<div><span class="dc-tt-mppt">' + escHtml(m.label) + '</span>' + (strShort ? '<span class="dc-tt-strings">' + escHtml(strShort) + '</span>' : '') + '</div>' +
+                '<span class="dc-tt-val">' + escHtml(valStr) + '</span>' +
+              '</div>';
+            }).join('') +
+          '</div>';
+        } else {
+          contentHtml = '<div style="font-size:0.75rem; color:var(--text-secondary); text-align:center; padding:0.5rem;">Caricamento dettaglio canali MPPT...</div>';
+        }
       }
+
+      tip.innerHTML =
+        '<div class="dc-tt-head">' +
+          '<div class="dc-tt-title">' +
+            '<i data-lucide="zap" style="width:14px; height:14px; color:var(--cyan);"></i>' +
+            '<span>' + escHtml(invId) + ' &bull; ' + (viewMode === "string" ? "STRINGHE DC (24)" : "CANALI MPPT (12)") + '</span>' +
+          '</div>' +
+          '<div class="dc-tt-switch">' +
+            '<button class="dc-tt-btn ' + (viewMode === "string" ? "active" : "") + '" onclick="switchTooltipDcView(\'string\', \'' + escHtml(invId) + '\', event)">STRINGHE</button>' +
+            '<button class="dc-tt-btn ' + (viewMode === "mppt" ? "active" : "") + '" onclick="switchTooltipDcView(\'mppt\', \'' + escHtml(invId) + '\', event)">MPPT (12)</button>' +
+          '</div>' +
+        '</div>' +
+        alertInfo.html +
+        '<div class="dc-tt-stats" style="margin-bottom:0.2rem;">Media: ' + avgStr + ' &bull; Totale: ' + totStr + '</div>' +
+        contentHtml +
+        '<div class="dc-tt-footer">Clicca sull\'inverter per aprire la telemetria diagnostica approfondita</div>';
     } else {
-      // 12 MPPT Channel View
-      if (dc.mppts && dc.mppts.length > 0) {
-        contentHtml = '<div class="dc-tt-grid">' +
-          dc.mppts.map(function (m) {
-            var valStr = m.v != null ? m.v.toFixed(1) + " A" : "--";
-            var strShort = m.strings.map(function (s) {
-              var sLabel = s.isReserve ? "R" : (s.code ? s.code : s.label.replace("STR ", "S"));
-              var sVal = s.isReserve ? "0A" : (s.perStringA != null ? s.perStringA.toFixed(1) + "A" : "--");
-              return sLabel + ":" + sVal;
-            }).join("  ");
-            var cls = m.status === "red" ? "crit" : (m.status === "yellow" ? "warn" : "");
-            return '<div class="dc-tt-item ' + cls + '">' +
-              '<div><span class="dc-tt-mppt">' + m.label + '</span>' + (strShort ? '<span class="dc-tt-strings">' + strShort + '</span>' : '') + '</div>' +
-              '<span class="dc-tt-val">' + valStr + '</span>' +
-            '</div>';
-          }).join('') +
-        '</div>';
-      } else {
-        contentHtml = '<div style="font-size:0.75rem; color:var(--text-secondary); text-align:center; padding:0.5rem;">Caricamento dettaglio canali MPPT...</div>';
-      }
+      var metricTitleMap = {
+        pr: "PERFORMANCE RATIO (PR)",
+        temp: "TEMPERATURA INVERTER",
+        ac: "POTENZA AC",
+        iso: "ISOLAMENTO DC"
+      };
+      var chipCls = isOffline ? "grey" : (hasCrit ? "crit" : (hasWarn ? "warn" : "ok"));
+      var chipLbl = isOffline ? "OFFLINE" : (hasCrit ? "CRITICO" : (hasWarn ? "ATTENZIONE" : "REGOLARE"));
+
+      var kpis = [
+        { key: "pr", lbl: "PR", val: invData.pr_v != null ? invData.pr_v.toFixed(1) + "%" : "--", st: isOffline ? "grey" : (invData.pr || "green") },
+        { key: "temp", lbl: "T", val: invData.temp_v != null ? invData.temp_v.toFixed(1) + "°C" : "--", st: isOffline ? "grey" : (invData.temp || "green") },
+        { key: "dc", lbl: "DC", val: invData.dc_v != null ? invData.dc_v.toFixed(1) + " A" : "--", st: isOffline ? "grey" : (invData.dc || "green") },
+        { key: "ac", lbl: "AC", val: invData.ac_v != null ? (invData.ac_v / 1000).toFixed(1) + " kW" : "--", st: isOffline ? "grey" : (invData.ac || "green") },
+        { key: "iso", lbl: "ISO", val: invData.iso_v != null ? invData.iso_v.toFixed(0) + " kΩ" : "--", st: isOffline ? "grey" : (invData.iso || "green") }
+      ];
+
+      var kpiStripHtml = '<div class="dc-tt-kpi-strip">' +
+        kpis.map(function (k) {
+          return '<div class="dc-tt-kpi-pill st-' + escHtml(k.st) + (k.key === metric ? ' focused' : '') + '">' +
+            '<span class="dc-tt-kpi-lbl">' + k.lbl + '</span>' +
+            '<span class="dc-tt-kpi-val">' + escHtml(k.val) + '</span>' +
+          '</div>';
+        }).join("") +
+      '</div>';
+
+      var bodyAlertsHtml = alertInfo.count > 0
+        ? alertInfo.html
+        : '<div class="dc-tt-alerts">' +
+            '<div class="dc-tt-alert-box ok">' +
+              '<div class="dc-tt-alert-title">' +
+                '<i data-lucide="check-circle-2" style="width:13px; height:13px; flex-shrink:0;"></i>' +
+                '<span>Tutti i parametri nella norma</span>' +
+              '</div>' +
+              '<div class="dc-tt-alert-desc">Nessuna anomalia attiva rilevata su questo inverter.</div>' +
+            '</div>' +
+          '</div>';
+
+      tip.innerHTML =
+        '<div class="dc-tt-head">' +
+          '<div class="dc-tt-title">' +
+            '<i data-lucide="activity" style="width:14px; height:14px; color:var(--cyan);"></i>' +
+            '<span>' + escHtml(invId) + ' &bull; ' + (metricTitleMap[metric] || "TELEMETRIA") + '</span>' +
+          '</div>' +
+          '<span class="dc-tt-status-chip ' + chipCls + '">' + chipLbl + '</span>' +
+        '</div>' +
+        kpiStripHtml +
+        bodyAlertsHtml +
+        '<div class="dc-tt-footer">Clicca sull\'inverter per aprire la telemetria diagnostica approfondita</div>';
     }
 
-    tip.innerHTML =
-      '<div class="dc-tt-head">' +
-        '<div class="dc-tt-title">' +
-          '<i data-lucide="zap" style="width:14px; height:14px; color:var(--cyan);"></i>' +
-          '<span>' + invId + ' &bull; ' + (viewMode === "string" ? "STRINGHE DC (24)" : "CANALI MPPT (12)") + '</span>' +
-        '</div>' +
-        '<div class="dc-tt-switch">' +
-          '<button class="dc-tt-btn ' + (viewMode === "string" ? "active" : "") + '" onclick="switchTooltipDcView(\'string\', \'' + invId + '\', event)">STRINGHE</button>' +
-          '<button class="dc-tt-btn ' + (viewMode === "mppt" ? "active" : "") + '" onclick="switchTooltipDcView(\'mppt\', \'' + invId + '\', event)">MPPT (12)</button>' +
-        '</div>' +
-      '</div>' +
-      '<div class="dc-tt-stats" style="margin-bottom:0.35rem;">Media: ' + avgStr + ' &bull; Totale: ' + totStr + '</div>' +
-      contentHtml +
-      '<div class="dc-tt-footer">💡 Clicca sull\'inverter per aprire la telemetria diagnostica approfondita</div>';
+    var anchorEl = null;
+    if (e && e.currentTarget && e.currentTarget.classList &&
+        (e.currentTarget.classList.contains("led-bar-segment") || e.currentTarget.classList.contains("tower-power-val"))) {
+      anchorEl = e.currentTarget;
+    } else {
+      anchorEl = document.getElementById("led-" + metric + "-" + invId) || document.getElementById("tower-" + invId);
+    }
 
     tip.style.display = "flex";
-    positionDcTooltip(e, e.currentTarget);
+    positionDcTooltip(e, anchorEl);
     requestAnimationFrame(function () {
       tip.classList.add("visible");
     });
@@ -604,10 +799,12 @@
     var tip = document.getElementById("dc-string-tooltip");
     if (!tip) return;
     tip.classList.remove("visible");
-    setTimeout(function () {
+    if (dcTipHideFinishTimer) clearTimeout(dcTipHideFinishTimer);
+    dcTipHideFinishTimer = setTimeout(function () {
       if (!tip.classList.contains("visible")) {
         tip.style.display = "none";
       }
+      dcTipHideFinishTimer = null;
     }, 150);
   }
 
@@ -625,7 +822,6 @@
         tower.className = "inverter-tower";
         tower.id = "tower-" + invId;
         tower.dataset.inverterId = invId;
-        tower.title = "Inverter " + invId + " (Clicca per telemetria approfondita)";
 
         tower.innerHTML =
           '<div class="tower-top">' +
@@ -633,31 +829,37 @@
             '<span class="tower-status-dot green" id="dot-' + invId + '"></span>' +
           '</div>' +
           '<div class="vertical-led-ladder">' +
-            '<div class="led-bar-segment green" id="led-pr-' + invId + '" title="PR"><span class="led-seg-label">PR</span></div>' +
-            '<div class="led-bar-segment green" id="led-temp-' + invId + '" title="Temperatura"><span class="led-seg-label">T</span></div>' +
-            '<div class="led-bar-segment green" id="led-dc-' + invId + '" title="DC Corrente"><span class="led-seg-label">DC</span></div>' +
-            '<div class="led-bar-segment green" id="led-ac-' + invId + '" title="AC Potenza"><span class="led-seg-label">AC</span></div>' +
-            '<div class="led-bar-segment green" id="led-iso-' + invId + '" title="Isolamento"><span class="led-seg-label">ISO</span></div>' +
+            '<div class="led-bar-segment green" id="led-pr-' + invId + '"><span class="led-seg-label">PR</span></div>' +
+            '<div class="led-bar-segment green" id="led-temp-' + invId + '"><span class="led-seg-label">T</span></div>' +
+            '<div class="led-bar-segment green" id="led-dc-' + invId + '"><span class="led-seg-label">DC</span></div>' +
+            '<div class="led-bar-segment green" id="led-ac-' + invId + '"><span class="led-seg-label">AC</span></div>' +
+            '<div class="led-bar-segment green" id="led-iso-' + invId + '"><span class="led-seg-label">ISO</span></div>' +
           '</div>' +
           '<div class="tower-load-track">' +
             '<div class="tower-load-fill" id="fill-' + invId + '" style="height: 0%"></div>' +
           '</div>' +
           '<span class="tower-power-val" id="kw-' + invId + '">-- kW</span>';
 
-        // Attach DC segment hover listeners for deep string tooltip
-        var dcSeg = tower.querySelector("#led-dc-" + invId);
-        if (dcSeg) {
-          dcSeg.style.cursor = "pointer";
-          dcSeg.addEventListener("mouseenter", (function (id) {
-            return function (e) { showDcStringsTooltip(e, id); };
-          })(invId));
-          dcSeg.addEventListener("mousemove", (function (id) {
-            return function (e) { positionDcTooltip(e, e.currentTarget); };
-          })(invId));
-          dcSeg.addEventListener("mouseleave", function () {
+        // Attach single custom NOC hover tooltip to all inverter metrics & kW label (no native browser title popups)
+        var hoverTargets = [
+          { sel: "#led-pr-" + invId, m: "pr" },
+          { sel: "#led-temp-" + invId, m: "temp" },
+          { sel: "#led-dc-" + invId, m: "dc" },
+          { sel: "#led-ac-" + invId, m: "ac" },
+          { sel: "#led-iso-" + invId, m: "iso" },
+          { sel: "#kw-" + invId, m: "ac" }
+        ];
+        hoverTargets.forEach(function (ht) {
+          var el = tower.querySelector(ht.sel);
+          if (!el) return;
+          el.style.cursor = "pointer";
+          el.addEventListener("mouseenter", (function (id, metric) {
+            return function (e) { showInverterTooltip(e, id, metric); };
+          })(invId, ht.m));
+          el.addEventListener("mouseleave", function () {
             scheduleHideDcStringsTooltip();
           });
-        }
+        });
 
         tower.addEventListener("click", (function (id) {
           return function () {
@@ -695,16 +897,12 @@
       var dot = document.getElementById("dot-" + invId);
       if (dot) dot.className = "tower-status-dot " + (isOffline ? "red" : status);
 
-      // LED Ladder Segments
-      setLedSegment("led-pr-" + invId, d.pr, "PR: " + (d.pr_v != null ? d.pr_v.toFixed(1) + "%" : "--"));
-      setLedSegment("led-temp-" + invId, d.temp, "Temp: " + (d.temp_v != null ? d.temp_v.toFixed(1) + "°C" : "--"));
-      
-      // DC Segment: Rich multiline tooltip with strings breakdown
-      var dcTitle = buildDcMultilineTitle(invId, d);
-      setLedSegment("led-dc-" + invId, d.dc, dcTitle);
-      
-      setLedSegment("led-ac-" + invId, d.ac, "AC: " + (d.ac_v != null ? (d.ac_v / 1000).toFixed(0) + "kW" : "--"));
-      setLedSegment("led-iso-" + invId, d.iso, "ISO: " + (d.iso_v != null ? d.iso_v.toFixed(0) + "kΩ" : "--"));
+      // LED Ladder Segments (native browser titles removed; custom NOC tooltip handles all metrics)
+      setLedSegment("led-pr-" + invId, d.pr);
+      setLedSegment("led-temp-" + invId, d.temp);
+      setLedSegment("led-dc-" + invId, d.dc);
+      setLedSegment("led-ac-" + invId, d.ac);
+      setLedSegment("led-iso-" + invId, d.iso);
 
       // Power Bar & KW
       var acWatts = d.ac_v || 0;
@@ -767,12 +965,12 @@
     }
   }
 
-  function setLedSegment(id, status, title) {
+  function setLedSegment(id, status) {
     var seg = document.getElementById(id);
     if (!seg) return;
     var col = status || "green";
     seg.className = "led-bar-segment " + col;
-    if (title) seg.title = title;
+    seg.removeAttribute("title");
   }
 
   /* -------------------------------------------------------------------------
@@ -1481,27 +1679,40 @@
     }
 
     // 3. AC Power Check
+    var matchingAcProb = null;
+    if (surveyed.problems && Array.isArray(surveyed.problems)) {
+      matchingAcProb = surveyed.problems.find(function (p) {
+        return ((p.inverters && p.inverters.indexOf(normId) !== -1) || p.element === normId || p.element === invId) &&
+          ((p.type && p.type.indexOf("AC") !== -1) || (p.key && p.key.indexOf("LOW_AC") !== -1));
+      });
+    }
     if (invData.ac === "red" || (invData.ac_v != null && invData.ac_v <= 1000 && isDaylight())) {
-      var kw = invData.ac_v ? (invData.ac_v / 1000).toFixed(1) + " kW" : "0 kW";
+      var kw = invData.ac_v != null ? (invData.ac_v / 1000).toFixed(1) + " kW" : "0 kW";
+      var isDeratedAc = invData.ac_v != null && invData.ac_v > 5000;
       reasons.push({
         type: "ac",
         severity: "red",
-        icon: "power-off",
-        title: "Produzione AC ASSENTE: " + kw,
-        desc: "L'inverter non sta immettendo potenza in rete (sgancio protezione di interfaccia o blocco inverter)."
+        icon: isDeratedAc ? "alert-octagon" : "power-off",
+        title: (isDeratedAc ? "Potenza AC CRITICA (Limitata/Derating): " : "Produzione AC ASSENTE: ") + kw,
+        desc: isDeratedAc
+          ? ((matchingAcProb && matchingAcProb.message) || "Potenza erogata criticamente inferiore alla mediana degli altri inverter. Possibile derating, limitazione o guasto parziale.")
+          : ((matchingAcProb && matchingAcProb.message) || "L'inverter non sta immettendo potenza in rete (sgancio protezione di interfaccia o blocco inverter).")
       });
     } else if (invData.ac === "yellow") {
-      var kw = invData.ac_v ? (invData.ac_v / 1000).toFixed(1) + " kW" : "--";
+      var kw = invData.ac_v != null ? (invData.ac_v / 1000).toFixed(1) + " kW" : "--";
       reasons.push({
         type: "ac",
         severity: "yellow",
         icon: "power",
         title: "Potenza AC RIDOTTA: " + kw,
-        desc: "Potenza prodotta al di sotto della media degli inverter adiacenti della stessa cabina."
+        desc: (matchingAcProb && matchingAcProb.message) || "Potenza prodotta al di sotto della media degli inverter adiacenti della stessa cabina."
       });
     }
 
     // 4. Performance Ratio Check
+    var prThresholds = (surveyed.thresholds && surveyed.thresholds.pr) || {};
+    var prRedMin = prThresholds.yellow != null ? prThresholds.yellow : 75;
+    var prYellowMin = prThresholds.green != null ? prThresholds.green : 85;
     if (invData.pr === "red") {
       var pr = invData.pr_v != null ? invData.pr_v.toFixed(1) + "%" : "--";
       reasons.push({
@@ -1509,7 +1720,7 @@
         severity: "red",
         icon: "trending-down",
         title: "Performance Ratio CRITICO: " + pr,
-        desc: "Rendimento dell'inverter crollato sotto la soglia minima (<60%)."
+        desc: "Rendimento dell'inverter crollato sotto la soglia minima (<" + prRedMin + "%)."
       });
     } else if (invData.pr === "yellow") {
       var pr = invData.pr_v != null ? invData.pr_v.toFixed(1) + "%" : "--";
@@ -1518,7 +1729,7 @@
         severity: "yellow",
         icon: "trending-down",
         title: "Performance Ratio BASSO: " + pr,
-        desc: "Rendimento inferiore al valore standard atteso (<75%)."
+        desc: "Rendimento inferiore al valore standard atteso (<" + prYellowMin + "%)."
       });
     }
 
@@ -1559,8 +1770,10 @@
       surveyed.problems.forEach(function (p) {
         if ((p.inverters && p.inverters.indexOf(normId) !== -1) || p.element === normId || p.element === invId) {
           var msg = p.message || p.key || "";
+          var isAcProb = (p.type && p.type.indexOf("AC") !== -1) || (p.key && p.key.indexOf("LOW_AC") !== -1);
+          var isPrProb = (p.type && p.type.indexOf("PR ") === 0) || (p.key && p.key.indexOf("LOW_PR") !== -1);
           var exists = reasons.some(function (r) {
-            return r.title.indexOf(p.type) !== -1 || r.desc.indexOf(msg) !== -1;
+            return r.title.indexOf(p.type) !== -1 || r.desc.indexOf(msg) !== -1 || (isAcProb && r.type === "ac") || (isPrProb && r.type === "pr");
           });
           if (!exists && msg) {
             reasons.push({
@@ -1966,8 +2179,141 @@
       ev.preventDefault();
     }
     state.tooltipDcView = view;
-    showDcStringsTooltip(ev, invId);
+    showInverterTooltip(ev, invId, "dc");
   };
+
+  /* -------------------------------------------------------------------------
+   * 8B. NOC AC CRITICAL ALERT SETTINGS MODAL
+   * ----------------------------------------------------------------------- */
+  function readV2AcInputs() {
+    var dropEl = document.getElementById("v2-cfg-ac-drop-pct");
+    var passEl = document.getElementById("v2-cfg-ac-crit-passes");
+    var tgEl = document.getElementById("v2-cfg-ac-tg");
+    var rawDrop = dropEl ? parseFloat(dropEl.value) : 45;
+    var rawPass = passEl ? parseInt(passEl.value, 10) : 2;
+    return {
+      drop: Number.isFinite(rawDrop) ? Math.min(94, Math.max(5, rawDrop)) : 45,
+      passes: Number.isFinite(rawPass) ? Math.min(10, Math.max(1, rawPass)) : 2,
+      tg: tgEl ? !!tgEl.checked : true
+    };
+  }
+
+  function updateV2AcPreview() {
+    var preview = document.getElementById("v2-cfg-ac-preview");
+    if (!preview) return;
+    var v = readV2AcInputs();
+    var remain = Math.round((100 - v.drop) * 10) / 10;
+    var tgNote = v.tg
+      ? ("Invio Telegram immediato dopo <b>" + v.passes + "</b> " + (v.passes === 1 ? "passaggio" : "passaggi consecutivi") + ".")
+      : "Notifica Telegram <b>disabilitata</b> (solo allarme su dashboard/mappa).";
+    preview.innerHTML =
+      "Soglia attiva: inverter in rosso (<b>POTENZA AC CRITICA</b>) se eroga <b>&gt;" + v.drop + "% sotto la mediana</b> " +
+      "(&lt; <b>" + remain + "%</b> della mediana impianto). " + tgNote;
+  }
+
+  function openNocSettingsModal() {
+    var modal = document.getElementById("noc-settings-modal");
+    var statusEl = document.getElementById("v2-cfg-status");
+    if (!modal) return;
+    if (statusEl) {
+      statusEl.textContent = "Caricamento...";
+      statusEl.style.color = "#94a3b8";
+    }
+    modal.style.display = "flex";
+    if (window.lucide) window.lucide.createIcons();
+
+    fetch("/api/settings", { credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (cfg) {
+        if (!cfg) return;
+        state.userSettings = cfg;
+        var th = cfg.thresholds || {};
+        var ap = cfg.alert_preferences || {};
+        var dropEl = document.getElementById("v2-cfg-ac-drop-pct");
+        var passEl = document.getElementById("v2-cfg-ac-crit-passes");
+        var tgEl = document.getElementById("v2-cfg-ac-tg");
+        if (dropEl) dropEl.value = th.ac_drop_below_pct !== undefined ? th.ac_drop_below_pct : 45;
+        if (passEl) passEl.value = th.ac_crit_passes !== undefined ? th.ac_crit_passes : 2;
+        if (tgEl) tgEl.checked = ap.ac_drop ? !!ap.ac_drop.telegram : true;
+        if (statusEl) statusEl.textContent = "";
+        updateV2AcPreview();
+      })
+      .catch(function () {
+        if (statusEl) {
+          statusEl.textContent = "Errore caricamento impostazioni.";
+          statusEl.style.color = "#f87171";
+        }
+        updateV2AcPreview();
+      });
+  }
+
+  function closeNocSettingsModal() {
+    var modal = document.getElementById("noc-settings-modal");
+    if (modal) modal.style.display = "none";
+  }
+
+  function saveNocSettings() {
+    var btn = document.getElementById("v2-btn-save-settings");
+    var statusEl = document.getElementById("v2-cfg-status");
+    var v = readV2AcInputs();
+    if (btn) btn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = "Salvataggio...";
+      statusEl.style.color = "#38bdf8";
+    }
+
+    var baseAcDb = state.userSettings && state.userSettings.alert_preferences && state.userSettings.alert_preferences.ac_drop
+      ? !!state.userSettings.alert_preferences.ac_drop.dashboard
+      : true;
+
+    fetch("/api/settings", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        thresholds: {
+          ac_drop_below_pct: v.drop,
+          ac_crit_passes: v.passes
+        },
+        alert_preferences: {
+          ac_drop: {
+            dashboard: baseAcDb,
+            telegram: v.tg
+          }
+        }
+      })
+    })
+      .then(function (r) {
+        return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+      })
+      .then(function (res) {
+        if (res.ok && res.data && res.data.status === "success") {
+          if (res.data.settings) state.userSettings = res.data.settings;
+          if (statusEl) {
+            statusEl.textContent = "Salvato! Rianalisi avviata.";
+            statusEl.style.color = "#34d399";
+          }
+          setTimeout(closeNocSettingsModal, 750);
+        } else {
+          if (statusEl) {
+            statusEl.textContent = (res.data && res.data.message) ? res.data.message : "Errore salvataggio.";
+            statusEl.style.color = "#f87171";
+          }
+        }
+      })
+      .catch(function () {
+        if (statusEl) {
+          statusEl.textContent = "Errore di rete durante il salvataggio.";
+          statusEl.style.color = "#f87171";
+        }
+      })
+      .finally(function () {
+        if (btn) btn.disabled = false;
+      });
+  }
+
+  window.openNocSettingsModal = openNocSettingsModal;
+  window.closeNocSettingsModal = closeNocSettingsModal;
 
   /* -------------------------------------------------------------------------
    * 9. WEBSOCKET & REST DATA SYNC
@@ -1991,6 +2337,8 @@
         var msg = JSON.parse(event.data);
         if (msg.type === "data_update" && msg.data) {
           applyDataUpdate(msg.data, msg.trackers);
+        } else if (msg.type === "config_update" && msg.data) {
+          state.userSettings = msg.data;
         }
       } catch (e) {}
     };

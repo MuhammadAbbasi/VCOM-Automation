@@ -1393,6 +1393,13 @@ function applyConfig(config) {
     if (el("cfg-tracker-deviation") && t.tracker_deviation !== undefined) {
       el("cfg-tracker-deviation").value = t.tracker_deviation;
     }
+    if (el("cfg-ac-drop-pct")) {
+      el("cfg-ac-drop-pct").value = t.ac_drop_below_pct !== undefined ? t.ac_drop_below_pct : 45;
+    }
+    if (el("cfg-ac-crit-passes")) {
+      el("cfg-ac-crit-passes").value = t.ac_crit_passes !== undefined ? t.ac_crit_passes : 2;
+    }
+    updateAcAlertHint();
   }
 
   // Alert Preferences
@@ -1462,6 +1469,17 @@ function applyConfig(config) {
   }
 }
 
+function updateAcAlertHint() {
+  const hintEl = el("cfg-ac-drop-hint");
+  if (!hintEl) return;
+  const rawDrop = parseFloat(el("cfg-ac-drop-pct")?.value);
+  const drop = Number.isFinite(rawDrop) ? Math.min(94, Math.max(5, rawDrop)) : 45;
+  const rawPasses = parseInt(el("cfg-ac-crit-passes")?.value, 10);
+  const passes = Number.isFinite(rawPasses) ? Math.min(10, Math.max(1, rawPasses)) : 2;
+  const remainPct = Math.round((100 - drop) * 10) / 10;
+  hintEl.textContent = `Allarme critico Telegram se Potenza AC > ${drop}% sotto la mediana (< ${remainPct}% della mediana) per ${passes} ${passes === 1 ? "passaggio" : "passaggi consecutivi"}.`;
+}
+
 async function handleSaveSettings() {
   const btn = el("save-settings-btn");
   if (!btn || btn.classList.contains("loading")) return;
@@ -1494,7 +1512,9 @@ async function handleSaveSettings() {
           afternoon_yellow: num("cfg-dca-yellow", 0.5)
         },
         min_downtime_minutes: num("cfg-min-downtime", 9),
-        tracker_deviation: num("cfg-tracker-deviation", 5.0)
+        tracker_deviation: num("cfg-tracker-deviation", 5.0),
+        ac_drop_below_pct: Math.min(94, Math.max(5, num("cfg-ac-drop-pct", 45))),
+        ac_crit_passes: Math.min(10, Math.max(1, Math.round(num("cfg-ac-crit-passes", 2))))
       },
       colors: {
         green: val("cfg-color-green") || "#10b981",
@@ -1596,6 +1616,7 @@ async function handleSaveSettings() {
 
 Soglia PR Verde: ${newConfig.thresholds.pr.green}%
 Soglia Temp Rossa: ${newConfig.thresholds.temp.red}°C
+Allarme AC Critico: -${newConfig.thresholds.ac_drop_below_pct}% (${newConfig.thresholds.ac_crit_passes} passaggi)
 Intervallo Estrazione: ${newConfig.collection_interval} min
 Telegram: ${newConfig.telegram.enabled ? "ABILITATO" : "DISABILITATO"}`;
       setTimeout(() => alert(summary), 50);
@@ -1906,6 +1927,11 @@ document.addEventListener("DOMContentLoaded", () => {
   if (saveSettingsBtn) {
     saveSettingsBtn.addEventListener("click", handleSaveSettings);
   }
+
+  ["cfg-ac-drop-pct", "cfg-ac-crit-passes"].forEach(id => {
+    const inp = el(id);
+    if (inp) inp.addEventListener("input", updateAcAlertHint);
+  });
 
   // Telegram test
   const testTgBtn = el("test-tg-btn");
