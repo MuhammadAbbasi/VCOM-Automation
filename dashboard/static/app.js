@@ -292,6 +292,9 @@ function updateInverterGrid(data) {
         const dcT   = ledHtml(dc,   "DC",   flags.dc_v);
         const acT   = ledHtml(ac,   "AC",   flags.ac_v);
         const isoT  = ledHtml(iso,  "ISO",  flags.iso_v);
+        // LIM: Active Power Limit from Logger4000 (power_limit_panel.js provides window.plLimitLed)
+        const lim   = (window.plLimitLed && window.plLimitLed(name)) || { color: "grey", title: "LIM: nessun dato" };
+        const limT  = `<span class="led ${lim.color}" title="${String(lim.title).replace(/"/g, "&quot;")}"></span>`;
         
         const getTitle = (html) => {
             const match = html.match(/title="([^"]+)"/);
@@ -301,7 +304,7 @@ function updateInverterGrid(data) {
         card.innerHTML = `
           <div class="inv-name">${shortName}</div>
           <div class="led-row">
-            ${prT} ${tempT} ${dcT} ${acT} ${isoT}
+            ${prT} ${tempT} ${dcT} ${acT} ${isoT} ${limT}
           </div>
           <div class="led-labels">
             <span class="led-label" title="${getTitle(prT)}">PR</span>
@@ -309,6 +312,7 @@ function updateInverterGrid(data) {
             <span class="led-label" title="${getTitle(dcT)}">DC</span>
             <span class="led-label" title="${getTitle(acT)}">AC</span>
             <span class="led-label" title="${getTitle(isoT)}">ISO</span>
+            <span class="led-label" title="${getTitle(limT)}">LIM</span>
           </div>
         `;
         cardsContainer.appendChild(card);
