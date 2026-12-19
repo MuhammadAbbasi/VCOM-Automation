@@ -305,7 +305,9 @@ def _record_power_limit_history(payload):
         if i.get("tx") and i.get("num"):
             rows.append((ts, f"{i['tx']}-{int(i['num']):02d}", i.get("limit_ratio_pct"),
                          None if i.get("limit_enabled") is None else int(bool(i.get("limit_enabled"))),
-                         i.get("active_power_kw")))
+                         i.get("active_power_kw"),
+                         None if i.get("running") is None else int(bool(i.get("running"))),
+                         i.get("device_status")))
     if not rows:
         return
     con = sqlite3.connect(POWER_LIMIT_HISTORY_DB, timeout=10)
@@ -313,7 +315,12 @@ def _record_power_limit_history(payload):
         con.execute("""CREATE TABLE IF NOT EXISTS power_limit_history (
             ts TEXT NOT NULL, inverter_id TEXT NOT NULL, ratio_pct REAL, enabled INTEGER, kw REAL,
             PRIMARY KEY (ts, inverter_id))""")
-        con.executemany("INSERT OR REPLACE INTO power_limit_history VALUES (?,?,?,?,?)", rows)
+        have = {r[1] for r in con.execute("PRAGMA table_info(power_limit_history)")}
+        for col, typ in (("running", "INTEGER"), ("device_status", "TEXT")):   # Standby ratio is not applied
+            if col not in have:
+                con.execute(f"ALTER TABLE power_limit_history ADD COLUMN {col} {typ}")
+        con.executemany("INSERT OR REPLACE INTO power_limit_history "
+                        "(ts, inverter_id, ratio_pct, enabled, kw, running, device_status) VALUES (?,?,?,?,?,?,?)", rows)
         con.commit()
     finally:
         con.close()

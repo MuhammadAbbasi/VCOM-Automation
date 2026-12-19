@@ -1894,18 +1894,44 @@ class AnalyticsManager {
                       dashArray: meta.map(s => s.limit ? 6 : 0) },
             colors,
             chart: { animations: { enabled: !many } },
-            tooltip: { theme: 'dark', shared: !many, x: { format: 'dd MMM HH:mm' },
-                       y: { formatter: (v, o) => {
-                           if (v == null) return "—";
-                           const s = meta[o && o.seriesIndex] || {};
-                           return `${v.toFixed(1)} ${s.unit || unit}`.trim();
-                       } } }
+            tooltip: { theme: 'dark', shared: true, intersect: false,
+                       custom: ({ dataPointIndex: i, w }) => this.tooltipHtml(i, w, meta, colors, unit) }
         });
+    }
+
+    // Every series at the hovered time: limits / plant lines first, then the inverters in a grid
+    tooltipHtml(i, w, meta, colors, unit) {
+        const t = new Date(w.globals.seriesX[0][i]);
+        const pad = n => String(n).padStart(2, "0");
+        const when = `${pad(t.getDate())}/${pad(t.getMonth() + 1)} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
+        const hidden = new Set(w.globals.collapsedSeriesIndices);
+        const rows = meta.map((s, k) => ({ s, k, v: (w.config.series[k].data[i] || [])[1] }))
+                         .filter(r => !hidden.has(r.k));
+        const val = r => r.v == null ? '<span style="opacity:.45">—</span>'
+            : `<b>${r.v.toFixed(1)}</b> ${r.s.unit || unit}`;
+        const dot = k => `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${colors[k]};margin-right:5px"></span>`;
+        const line = r => `<div style="display:flex;justify-content:space-between;gap:10px;white-space:nowrap">`
+            + `<span>${dot(r.k)}${r.s.name}</span><span>${val(r)}</span></div>`;
+        const head = rows.filter(r => r.s.limit || r.s.overlay || r.s.color);
+        const inv = rows.filter(r => !(r.s.limit || r.s.overlay || r.s.color));
+        let html = `<div style="padding:8px 10px;font-size:11px;line-height:1.45;max-width:760px">`
+                 + `<div style="font-weight:600;margin-bottom:4px">${when}</div>`;
+        if (inv.length > 1) {
+            const tot = inv.reduce((a, r) => a + (r.v || 0), 0);
+            html += `<div style="margin-bottom:4px">Totale ${inv.length} inverter: <b>${tot.toFixed(0)} ${unit}</b></div>`;
+        }
+        if (inv.length) {
+            const cols = inv.length > 24 ? 4 : inv.length > 8 ? 3 : 1;
+            html += `<div style="display:grid;grid-template-columns:repeat(${cols},auto);column-gap:16px">`
+                  + inv.map(line).join("") + `</div>`;
+        }
+        if (head.length) html += `<div style="border-top:1px solid #334155;margin-top:5px;padding-top:4px">${head.map(line).join("")}</div>`;
+        return html + `</div>`;
     }
 
     updateStats(data) {
         let allVals = [];
-        data.series.forEach(s => { if (!s.limit && s.data) allVals = allVals.concat(s.data); });
+        data.series.forEach(s => { if (!s.limit && !s.overlay && s.data) allVals = allVals.concat(s.data); });
         
         if (allVals.length === 0) {
             el("ana-stat-peak").textContent = "—";

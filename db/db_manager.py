@@ -1612,17 +1612,48 @@ VCOM_LIMIT_COL = "Potenza attiva [%]"   # plant-level active power limit in VCOM
 POWER_LIMIT_HISTORY_DB = DB_DIR / "power_limit_history.db"
 
 
-def _points(sr: "pd.Series", max_points: int) -> list:
-    sr = sr.dropna()
-    if len(sr) > max_points:
-        span = (sr.index[-1] - sr.index[0]).total_seconds() / 60
-        sr = sr.resample(f"{int(np.ceil(span / max_points))}min").mean().dropna()
-    return [[t.strftime("%Y-%m-%dT%H:%M:%S"), round(float(v), 1)] for t, v in sr.items()]
+def _on_grid(sr: "pd.Series", grid: "pd.DatetimeIndex", bucket_min: int, hold_min: float = 0) -> list:
+    """Put a series on the chart grid so every series has a value at every timestamp
+    (shared tooltip). Samples are averaged per bucket; a coarser series (15-min logger,
+    5-min VCOM) holds its last value for hold_min. A NaN sample (e.g. inverter in Standby)
+    stays NaN — it is not filled from the previous value."""
+    out = [None] * len(grid)
+    if sr is None or sr.empty or not len(grid):
+        return out
+    sr = sr.sort_index()
+    b = pd.Timedelta(minutes=bucket_min)
+    pos = grid.searchsorted(sr.index, side="right") - 1
+    ok = (pos >= 0) & (sr.index < grid[np.clip(pos, 0, None)] + b)
+    if not ok.any():
+        return out
+    means = pd.Series(sr.values[ok].astype(float), index=pos[ok]).groupby(level=0).mean()
+    hold = pd.Timedelta(minutes=hold_min)
+    last_v, last_t = None, None
+    for i, t in enumerate(grid):
+        if i in means.index:
+            v = means[i]
+            last_v, last_t = (None if pd.isna(v) else round(float(v), 1)), t
+            out[i] = last_v
+        elif last_v is not None and t - last_t <= hold:
+            out[i] = last_v
+    return out
 
 
-def _const_suffix(pts: list) -> str:
-    vals = {v for _, v in pts}
-    return f" {vals.pop():.1f} %" if len(vals) == 1 else " [%]"
+def _const_suffix(vals: "pd.Series") -> str:
+    v = set(pd.Series(vals).dropna().round(1))
+    return f" {v.pop():.1f} %" if len(v) == 1 else " [%]"
+
+
+def _inv_label(invs: list) -> str:
+    """['TX3-01'..'TX3-12'] -> 'TX3'; ['TX1-*' all, 'TX2-*' all] -> 'TX1+TX2'; else the ids."""
+    by_tx = {}
+    for i in invs:
+        by_tx.setdefault(i.split("-")[0], []).append(i)
+    parts = []
+    for tx in sorted(by_tx):
+        ids = sorted(by_tx[tx])
+        parts.append(tx if len(ids) == 12 else ", ".join(ids))
+    return " + ".join(parts)
 
 
 def _read_history(sql: str, params: list) -> "pd.DataFrame":
@@ -1639,80 +1670,94 @@ def _read_history(sql: str, params: list) -> "pd.DataFrame":
         return pd.DataFrame()
 
 
-def _logger_plant_series(t0, t1, max_points: int) -> list:
+def _limit_history(t0, t1, inverter_ids: list = None) -> "pd.DataFrame":
+    """Logger4000 ratio per inverter; the ratio of an inverter that is not running
+    (Standby at night: it reads 100 % but is not applied) is set to NaN."""
+    a, b = t0.strftime("%Y-%m-%dT%H:%M:%S"), t1.strftime("%Y-%m-%dT%H:%M:%S")
+    sql, params = "SELECT * FROM power_limit_history WHERE ts >= ? AND ts <= ?", [a, b]
+    if inverter_ids:
+        sql += f" AND inverter_id IN ({','.join('?' * len(inverter_ids))})"
+        params += list(inverter_ids)
+    h = _read_history(sql, params)
+    if h.empty:
+        return h
+    h["ts"] = pd.to_datetime(h["ts"], errors="coerce")
+    h = h.dropna(subset=["ts"])
+    run = h["running"] if "running" in h.columns else pd.Series(np.nan, index=h.index)
+    run = run.where(run.notna(), (pd.to_numeric(h["kw"], errors="coerce") > 0).astype(float))
+    h["running"] = run.astype(bool)
+    h.loc[~h["running"], "ratio_pct"] = np.nan
+    return h
+
+
+# each extra series: {"name", "unit", "sr": pd.Series, "hold": minutes, ...}
+def _logger_plant_series(t0, t1) -> list:
     """Logger4000 overlay for the plant view: total kW (1-min live feed, else 15-min sum of the
-    36 inverters) and the limit ratio all inverters follow (median), plus the lowest inverter
-    when one is off the common value."""
+    36 inverters), the limit ratio the running inverters follow (median), and the lowest
+    running inverter when one is off the common value."""
     out = []
     a, b = t0.strftime("%Y-%m-%dT%H:%M:%S"), t1.strftime("%Y-%m-%dT%H:%M:%S")
     live = _read_history("SELECT ts, total_kw FROM plant_power WHERE ts >= ? AND ts <= ? AND tx_ok = 3", [a, b])
-    inv = _read_history("SELECT ts, ratio_pct, kw FROM power_limit_history WHERE ts >= ? AND ts <= ?", [a, b])
+    inv = _limit_history(t0, t1)
     kw = pd.Series(dtype=float)
     if not live.empty:
         kw = live.assign(ts=pd.to_datetime(live.ts, errors="coerce")).dropna(subset=["ts"]).set_index("ts")["total_kw"]
     if not inv.empty:
-        inv["ts"] = pd.to_datetime(inv.ts, errors="coerce")
-        g = inv.dropna(subset=["ts"]).groupby("ts")
+        g = inv.groupby("ts")
         s15 = g["kw"].agg(lambda x: x.sum() if x.notna().sum() == 36 else np.nan)
         if not kw.empty:
             s15 = s15[s15.index < kw.index.min()]
         kw = pd.concat([s15, kw]).sort_index()
-    pts = _points(kw.astype(float), max_points)
-    if pts:
-        out.append({"name": "Logger4000 (36 inv.)", "unit": "kW", "color": "#a855f7", "points": pts})
-    if not inv.empty:
-        g = inv.dropna(subset=["ts"]).groupby("ts")["ratio_pct"]
-        med, low = g.median(), g.min()
-        pts = _points(med, max_points)
-        if pts:
-            out.append({"name": f"Limite Logger4000{_const_suffix(pts)}", "unit": "%", "limit": True,
-                        "color": "#a855f7", "points": pts})
-        if ((med - low) > 0.05).any():
-            out.append({"name": "Logger4000 inverter più basso [%]", "unit": "%", "limit": True,
-                        "color": "#ef4444", "points": _points(low, max_points)})
+    if not kw.dropna().empty:
+        out.append({"name": "Logger4000 (36 inv.)", "unit": "kW", "color": "#a855f7", "overlay": True,
+                    "sr": kw.astype(float), "hold": 16})
+    if not inv.empty and inv["ratio_pct"].notna().any():
+        g = inv.groupby("ts")["ratio_pct"]
+        med = g.median()
+        # the running inverter furthest from the common value (higher or lower)
+        far = inv.assign(d=(inv["ratio_pct"] - inv["ts"].map(med)).abs()).dropna(subset=["d"])
+        far = far.loc[far.groupby("ts")["d"].idxmax()].set_index("ts")
+        out.append({"name": f"Limite Logger4000{_const_suffix(med)}", "unit": "%", "limit": True,
+                    "color": "#a855f7", "sr": med, "hold": 16})
+        if (far["d"] > 0.05).any():
+            out.append({"name": "Logger4000 inverter diverso [%]", "unit": "%", "limit": True,
+                        "color": "#ef4444", "sr": far["ratio_pct"].where(far["d"] > 0.05), "hold": 16})
     return out
 
 
-def _power_limit_series(conn, t0, t1, inverter_ids: list, max_points: int) -> list:
+def _power_limit_series(conn, t0, t1, inverter_ids: list) -> list:
     """Active Power Limit Ratio [%] lines for the Potenza attiva chart.
-    inverter_ids empty -> plant: VCOM grid-operator setpoint (5-min, history since VCOM import).
-    inverter_ids given -> Logger4000 ratio per inverter (15-min, recorded by receiver.py);
-    inverters with an identical curve are merged into one line so 36 x 87.6 is one line,
-    and any inverter on a different ratio stands out. Before logger history exists the
-    VCOM setpoint fills in."""
+    inverter_ids empty -> plant: VCOM "Potenza attiva [%]" (5-min).
+    inverter_ids given -> Logger4000 ratio per inverter (15-min, recorded by receiver.py),
+    only while the inverter runs; inverters with an identical curve are merged into one
+    line named by transformer (e.g. "TX1 + TX2"), so a group that differs stands out.
+    Before logger history exists the VCOM value fills in."""
     out = []
     d0, d1 = t0.strftime("%Y-%m-%d"), t1.strftime("%Y-%m-%d")
-    if inverter_ids and POWER_LIMIT_HISTORY_DB.exists():
-        try:
-            hc = sqlite3.connect(f"file:{POWER_LIMIT_HISTORY_DB}?mode=ro", uri=True, timeout=5)
-            try:
-                ph = ",".join("?" * len(inverter_ids))
-                h = pd.read_sql_query(
-                    f"SELECT ts, inverter_id, ratio_pct FROM power_limit_history WHERE ts >= ? AND ts <= ? "
-                    f"AND inverter_id IN ({ph})", hc,
-                    params=[t0.strftime("%Y-%m-%dT%H:%M:%S"), t1.strftime("%Y-%m-%dT%H:%M:%S"), *inverter_ids])
-            finally:
-                hc.close()
-        except Exception as e:
-            logger.warning(f"[DB] power limit history unreadable: {e}")
-            h = pd.DataFrame()
+    vcom_t1 = t1
+    if inverter_ids:
+        h = _limit_history(t0, t1, inverter_ids)
         if not h.empty:
-            h["ts"] = pd.to_datetime(h["ts"], errors="coerce")
-            wide = h.dropna(subset=["ts"]).pivot_table(index="ts", columns="inverter_id", values="ratio_pct", aggfunc="last")
+            wide = h.pivot_table(index="ts", columns="inverter_id", values="ratio_pct", aggfunc="last", dropna=False)
+            # an inverter only gets its own line when, while running, it reads a value other than
+            # the majority at that time (gaps from Standby / start-up don't split the groups)
+            w = wide.round(1)
+            major = w.mode(axis=1)[0] if not w.dropna(how="all").empty else pd.Series(np.nan, index=w.index)
             groups = {}
-            for inv in sorted(wide.columns):
-                key = tuple(wide[inv].round(1).fillna(-1).tolist())
+            for inv in sorted(w.columns):
+                dev = w[inv].notna() & major.notna() & (w[inv] != major)
+                key = tuple(zip(w.index[dev], w[inv][dev]))
                 groups.setdefault(key, []).append(inv)
             for invs in sorted(groups.values(), key=len, reverse=True):
-                pts = _points(wide[invs[0]], max_points)
-                name = (f"Limite potenza attiva ({len(invs)} inv.)" if len(invs) > 1 else f"Limite {invs[0]}")
-                out.append({"name": f"{name}{_const_suffix(pts)}", "unit": "%", "limit": True,
-                            "inverters": invs, "points": pts})
+                sr = w[invs].median(axis=1)
+                if sr.dropna().empty:
+                    continue
+                out.append({"name": f"Limite {_inv_label(invs)}{_const_suffix(sr)}", "unit": "%", "limit": True,
+                            "inverters": invs, "sr": sr, "hold": 16})
             first = wide.index.min()
-            if first > t0:            # logger history starts inside the window: VCOM before it
-                t1 = first
-            else:
+            if first <= t0:
                 return out
+            vcom_t1 = first           # logger history starts inside the window: VCOM before it
     try:
         v = pd.read_sql_query(
             f'SELECT _date, Ora, "{VCOM_LIMIT_COL}" AS v FROM potenza_attiva WHERE _date >= ? AND _date <= ?',
@@ -1722,11 +1767,12 @@ def _power_limit_series(conn, t0, t1, inverter_ids: list, max_points: int) -> li
     if not v.empty:
         v["ts"] = pd.to_datetime(v["_date"] + "T" + v["Ora"].map(_ora_to_hhmm), errors="coerce")
         sr = (v.dropna(subset=["ts"]).drop_duplicates("ts", keep="last").set_index("ts").sort_index()["v"])
-        sr = pd.to_numeric(sr, errors="coerce").loc[t0:t1]
-        pts = _points(sr, max_points)
-        if pts:
-            out.append({"name": f"Potenza attiva VCOM{_const_suffix(pts)}", "unit": "%", "color": "#f59e0b",
-                        "limit": True, "points": pts})
+        sr = pd.to_numeric(sr, errors="coerce").loc[t0:vcom_t1]
+        if inverter_ids:
+            sr = sr[sr.index < vcom_t1]
+        if not sr.dropna().empty:
+            out.append({"name": f"Potenza attiva VCOM{_const_suffix(sr)}", "unit": "%", "color": "#f59e0b",
+                        "limit": True, "sr": sr, "hold": 6})
     return out
 
 
@@ -1737,8 +1783,9 @@ def get_active_power_history(scope: str, date_start: str, date_end: str,
 
     scope="plant":     whole plant from VCOM ("Potenza [kW]" in potenza_attiva, 5-min)
     scope="inverters": AC power of each inverter ("Potenza AC (INV TXn-mm) [W]" in potenza_ac, 1-min)
-    The window runs from date_start+time_start to date_end+time_end. Long windows are
-    averaged into equal buckets so the chart stays under max_points per series.
+    The window runs from date_start+time_start to date_end+time_end. Every series (power,
+    Logger4000, limits) is put on one regular time grid so hovering shows all values at that
+    time; long windows use larger buckets to stay under max_points.
     """
     conn = get_data_conn()
     try:
@@ -1757,35 +1804,43 @@ def get_active_power_history(scope: str, date_start: str, date_end: str,
         df = pd.read_sql_query(
             f'SELECT _date, Ora, {sel} FROM "{table}" WHERE _date >= ? AND _date <= ?',
             conn, params=(date_start, date_end))
-        if df.empty:
-            return {"timestamps": [], "series": [], "unit": "kW"}
-        df["ts"] = pd.to_datetime(df["_date"] + "T" + df["Ora"].map(_ora_to_hhmm), errors="coerce")
-        df = df.dropna(subset=["ts"]).drop_duplicates("ts", keep="last").set_index("ts").sort_index()
         t0 = pd.Timestamp(f"{date_start}T{time_start or '00:00'}")
         t1 = pd.Timestamp(f"{date_end}T{time_end or '23:59'}") + pd.Timedelta(seconds=59)
-        df = df.loc[t0:t1, list(wanted)].apply(pd.to_numeric, errors="coerce") * factor
-        if df.empty:
-            return {"timestamps": [], "series": [], "unit": "kW"}
-        step_min = 5 if scope == "plant" else 1
-        span_min = (df.index[-1] - df.index[0]).total_seconds() / 60
-        if span_min / step_min > max_points:
-            bucket = int(np.ceil(span_min / max_points / step_min)) * step_min
-            df = df.resample(f"{bucket}min").mean()
-            df = df.dropna(how="all")
-        df = df.round(1).replace([np.inf, -np.inf], np.nan)
-        series = [{"name": wanted[c], "unit": "kW", "data": [None if pd.isna(v) else float(v) for v in df[c]]}
-                  for c in wanted]
+        if not df.empty:
+            df["ts"] = pd.to_datetime(df["_date"] + "T" + df["Ora"].map(_ora_to_hhmm), errors="coerce")
+            df = df.dropna(subset=["ts"]).drop_duplicates("ts", keep="last").set_index("ts").sort_index()
+            df = df.loc[t0:t1, list(wanted)].apply(pd.to_numeric, errors="coerce") * factor
+            df = df.replace([np.inf, -np.inf], np.nan)
         ids = list(wanted.values()) if scope != "plant" else []
-        limits = _power_limit_series(conn, t0, t1, ids, max_points)
+        extra = _power_limit_series(conn, t0, t1, ids)
         if scope == "plant":
-            limits = _logger_plant_series(t0, t1, max_points) + limits
+            extra = _logger_plant_series(t0, t1) + extra
+        if df.empty and not extra:
+            return {"timestamps": [], "series": [], "unit": "kW"}
+
+        # one regular grid for everything, ending at the last sample of any series
+        step = 5 if scope == "plant" else 1
+        last = max(([df.index.max()] if not df.empty else []) +
+                   [e["sr"].dropna().index.max() for e in extra if not e["sr"].dropna().empty])
+        first = min(([df.index.min()] if not df.empty else []) +
+                    [e["sr"].index.min() for e in extra])
+        g0, g1 = max(t0, first).floor(f"{step}min"), min(t1, last)
+        span = max((g1 - g0).total_seconds() / 60, step)
+        bucket = int(np.ceil(span / max_points / step)) * step if span / step > max_points else step
+        grid = pd.date_range(g0.floor(f"{bucket}min"), g1, freq=f"{bucket}min")
+
+        series = [{"name": wanted[c], "unit": "kW", "data": _on_grid(df[c], grid, bucket, step - 1 if step > 1 else 0)}
+                  for c in wanted] if not df.empty else []
+        for e in extra:
+            sr = e.pop("sr")
+            e["data"] = _on_grid(sr, grid, bucket, e.pop("hold", 0))
         return {
-            "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in df.index],
-            "series": series + limits,
+            "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in grid],
+            "series": series + extra,
             "unit": "kW",
         }
     except Exception as e:
-        logger.error(f"Error fetching active power history: {e}")
+        logger.exception(f"Error fetching active power history: {e}")
         return {"timestamps": [], "series": [], "error": str(e)}
 
 
