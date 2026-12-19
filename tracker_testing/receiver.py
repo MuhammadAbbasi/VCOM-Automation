@@ -271,12 +271,42 @@ def _send_group_telegram(msg: str):
     return True
 
 
+POWER_LIMIT_HISTORY_DB = ROOT_DIR / "db" / "power_limit_history.db"   # per-inverter ratio every 15 min (Analisi)
+
+
+def _record_power_limit_history(payload):
+    """Append each inverter's Active Power Limit Ratio to db/power_limit_history.db."""
+    import sqlite3
+    ts = (payload.get("timestamp") or datetime.now().isoformat(timespec="seconds"))[:19]
+    rows = []
+    for i in payload.get("inverters") or []:
+        if i.get("tx") and i.get("num"):
+            rows.append((ts, f"{i['tx']}-{int(i['num']):02d}", i.get("limit_ratio_pct"),
+                         None if i.get("limit_enabled") is None else int(bool(i.get("limit_enabled"))),
+                         i.get("active_power_kw")))
+    if not rows:
+        return
+    con = sqlite3.connect(POWER_LIMIT_HISTORY_DB, timeout=10)
+    try:
+        con.execute("""CREATE TABLE IF NOT EXISTS power_limit_history (
+            ts TEXT NOT NULL, inverter_id TEXT NOT NULL, ratio_pct REAL, enabled INTEGER, kw REAL,
+            PRIMARY KEY (ts, inverter_id))""")
+        con.executemany("INSERT OR REPLACE INTO power_limit_history VALUES (?,?,?,?,?)", rows)
+        con.commit()
+    finally:
+        con.close()
+
+
 def handle_power_limit(payload):
     """Store the reading in db/power_limit.json, detect changes, alert on Telegram.
     PPC limit = value all inverters follow; standard 87.6 %.  Another value on all
     inverters = external curtailment (warning on start / change / end).
     Problem   = inverter not following it / no communication / stopped (needs a human now)."""
     now = datetime.now()
+    try:
+        _record_power_limit_history(payload)
+    except Exception as e:
+        logging.warning(f"[POWER LIMIT] history not recorded: {e}")
     try:
         state = json.loads(POWER_LIMIT_FILE.read_text(encoding="utf-8")) if POWER_LIMIT_FILE.exists() else {}
     except Exception:

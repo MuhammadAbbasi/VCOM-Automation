@@ -1782,7 +1782,17 @@ class AnalyticsManager {
             noData: { text: 'Select filters and run analysis' }
         };
 
+        this.baseOptions = options;
         this.chart = new ApexCharts(el("analytics-chart"), options);
+        this.chart.render();
+    }
+
+    // Rebuild the chart: axis count / series count change between metrics and views
+    renderChart(over) {
+        const o = Object.assign({}, this.baseOptions, over);
+        o.chart = Object.assign({}, this.baseOptions.chart, over.chart || {});
+        if (this.chart) this.chart.destroy();
+        this.chart = new ApexCharts(el("analytics-chart"), o);
         this.chart.render();
     }
 
@@ -1853,25 +1863,49 @@ class AnalyticsManager {
         
         const series = data.series.map(s => ({
             name: s.name,
-            data: s.data.map((val, i) => [timestamps[i], val])
+            data: s.points ? s.points.map(([t, v]) => [new Date(t).getTime(), v])
+                           : s.data.map((val, i) => [timestamps[i], val])
         }));
         const unit = data.unit || "";
-        const many = series.length > 12;
-        this.chart.updateOptions({
-            yaxis: { title: { text: unit ? `Potenza [${unit}]` : 'Value' },
-                     labels: { formatter: v => v == null ? "" : (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)) } },
-            stroke: { curve: 'straight', width: many ? 1.2 : 2 },
-            colors: many ? series.map((_, i) => `hsl(${Math.round(i * 360 / series.length)},70%,60%)`) : ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'],
+        const meta = data.series;
+        const limIdx = meta.map((s, i) => s.limit ? i : -1).filter(i => i >= 0);
+        const nMain = meta.length - limIdx.length;
+        const many = nMain > 12;
+        const fmt = v => v == null ? "" : (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1));
+        // one axis per series (ApexCharts), grouped: kW on the left, limit % on the right
+        const yaxis = !limIdx.length
+            ? { title: { text: unit ? `Potenza [${unit}]` : 'Value' }, labels: { formatter: fmt } }
+            : [
+                { seriesName: meta.filter(s => !s.limit).map(s => s.name), min: 0,
+                  title: { text: `Potenza [${unit}]` }, labels: { formatter: fmt } },
+                { seriesName: meta.filter(s => s.limit).map(s => s.name), opposite: true, min: 0, max: 100,
+                  title: { text: 'Limite potenza attiva [%]' }, labels: { formatter: v => v == null ? "" : v.toFixed(0) } }
+              ];
+        const palette = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'];
+        let k = 0;
+        const colors = meta.map((s, i) => s.limit
+            ? (s.inverters && s.inverters.length === 1 ? '#ef4444' : '#f59e0b')
+            : (many ? `hsl(${Math.round(i * 360 / nMain)},70%,60%)` : palette[k++ % palette.length]));
+        this.renderChart({
+            series,
+            legend: { position: 'top', horizontalAlign: 'left', offsetX: 0, clusterGroupedSeries: false, clusterGroupedSeriesOrientation: 'horizontal', itemMargin: { horizontal: 6, vertical: 2 } },
+            yaxis,
+            stroke: { curve: 'straight', width: meta.map(s => s.limit ? 2.5 : (many ? 1.2 : 2)),
+                      dashArray: meta.map(s => s.limit ? 6 : 0) },
+            colors,
             chart: { animations: { enabled: !many } },
             tooltip: { theme: 'dark', shared: !many, x: { format: 'dd MMM HH:mm' },
-                       y: { formatter: v => v == null ? "—" : `${v.toFixed(1)} ${unit}`.trim() } }
-        }, false, false);
-        this.chart.updateSeries(series);
+                       y: { formatter: (v, o) => {
+                           if (v == null) return "—";
+                           const s = meta[o && o.seriesIndex] || {};
+                           return `${v.toFixed(1)} ${s.unit || unit}`.trim();
+                       } } }
+        });
     }
 
     updateStats(data) {
         let allVals = [];
-        data.series.forEach(s => allVals = allVals.concat(s.data));
+        data.series.forEach(s => { if (!s.limit && s.data) allVals = allVals.concat(s.data); });
         
         if (allVals.length === 0) {
             el("ana-stat-peak").textContent = "—";

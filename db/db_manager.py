@@ -1603,6 +1603,80 @@ def _ora_to_hhmm(o) -> str:
         return str(o)
 
 
+VCOM_LIMIT_COL = "Valore nominale della potenza attiva (gestore di rete) [%]"
+POWER_LIMIT_HISTORY_DB = DB_DIR / "power_limit_history.db"
+
+
+def _points(sr: "pd.Series", max_points: int) -> list:
+    sr = sr.dropna()
+    if len(sr) > max_points:
+        span = (sr.index[-1] - sr.index[0]).total_seconds() / 60
+        sr = sr.resample(f"{int(np.ceil(span / max_points))}min").mean().dropna()
+    return [[t.strftime("%Y-%m-%dT%H:%M:%S"), round(float(v), 1)] for t, v in sr.items()]
+
+
+def _const_suffix(pts: list) -> str:
+    vals = {v for _, v in pts}
+    return f" {vals.pop():.1f} %" if len(vals) == 1 else " [%]"
+
+
+def _power_limit_series(conn, t0, t1, inverter_ids: list, max_points: int) -> list:
+    """Active Power Limit Ratio [%] lines for the Potenza attiva chart.
+    inverter_ids empty -> plant: VCOM grid-operator setpoint (5-min, history since VCOM import).
+    inverter_ids given -> Logger4000 ratio per inverter (15-min, recorded by receiver.py);
+    inverters with an identical curve are merged into one line so 36 x 87.6 is one line,
+    and any inverter on a different ratio stands out. Before logger history exists the
+    VCOM setpoint fills in."""
+    out = []
+    d0, d1 = t0.strftime("%Y-%m-%d"), t1.strftime("%Y-%m-%d")
+    if inverter_ids and POWER_LIMIT_HISTORY_DB.exists():
+        try:
+            hc = sqlite3.connect(f"file:{POWER_LIMIT_HISTORY_DB}?mode=ro", uri=True, timeout=5)
+            try:
+                ph = ",".join("?" * len(inverter_ids))
+                h = pd.read_sql_query(
+                    f"SELECT ts, inverter_id, ratio_pct FROM power_limit_history WHERE ts >= ? AND ts <= ? "
+                    f"AND inverter_id IN ({ph})", hc,
+                    params=[t0.strftime("%Y-%m-%dT%H:%M:%S"), t1.strftime("%Y-%m-%dT%H:%M:%S"), *inverter_ids])
+            finally:
+                hc.close()
+        except Exception as e:
+            logger.warning(f"[DB] power limit history unreadable: {e}")
+            h = pd.DataFrame()
+        if not h.empty:
+            h["ts"] = pd.to_datetime(h["ts"], errors="coerce")
+            wide = h.dropna(subset=["ts"]).pivot_table(index="ts", columns="inverter_id", values="ratio_pct", aggfunc="last")
+            groups = {}
+            for inv in sorted(wide.columns):
+                key = tuple(wide[inv].round(1).fillna(-1).tolist())
+                groups.setdefault(key, []).append(inv)
+            for invs in sorted(groups.values(), key=len, reverse=True):
+                pts = _points(wide[invs[0]], max_points)
+                name = (f"Limite potenza attiva ({len(invs)} inv.)" if len(invs) > 1 else f"Limite {invs[0]}")
+                out.append({"name": f"{name}{_const_suffix(pts)}", "unit": "%", "limit": True,
+                            "inverters": invs, "points": pts})
+            first = wide.index.min()
+            if first > t0:            # logger history starts inside the window: VCOM before it
+                t1 = first
+            else:
+                return out
+    try:
+        v = pd.read_sql_query(
+            f'SELECT _date, Ora, "{VCOM_LIMIT_COL}" AS v FROM potenza_attiva WHERE _date >= ? AND _date <= ?',
+            conn, params=(d0, d1))
+    except Exception:
+        return out
+    if not v.empty:
+        v["ts"] = pd.to_datetime(v["_date"] + "T" + v["Ora"].map(_ora_to_hhmm), errors="coerce")
+        sr = (v.dropna(subset=["ts"]).drop_duplicates("ts", keep="last").set_index("ts").sort_index()["v"])
+        sr = pd.to_numeric(sr, errors="coerce").loc[t0:t1]
+        pts = _points(sr, max_points)
+        if pts:
+            out.append({"name": f"Limite potenza attiva (VCOM){_const_suffix(pts)}", "unit": "%",
+                        "limit": True, "points": pts})
+    return out
+
+
 def get_active_power_history(scope: str, date_start: str, date_end: str,
                              time_start: str = None, time_end: str = None,
                              inverter_ids: list[str] = None, max_points: int = 1500) -> dict:
@@ -1646,10 +1720,13 @@ def get_active_power_history(scope: str, date_start: str, date_end: str,
             df = df.resample(f"{bucket}min").mean()
             df = df.dropna(how="all")
         df = df.round(1).replace([np.inf, -np.inf], np.nan)
+        series = [{"name": wanted[c], "unit": "kW", "data": [None if pd.isna(v) else float(v) for v in df[c]]}
+                  for c in wanted]
+        ids = list(wanted.values()) if scope != "plant" else []
+        limits = _power_limit_series(conn, t0, t1, ids, max_points)
         return {
             "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in df.index],
-            "series": [{"name": wanted[c], "data": [None if pd.isna(v) else float(v) for v in df[c]]}
-                       for c in wanted],
+            "series": series + limits,
             "unit": "kW",
         }
     except Exception as e:
