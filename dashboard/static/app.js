@@ -1788,6 +1788,22 @@ class AnalyticsManager {
 
     setupListeners() {
         el("ana-run-btn").addEventListener("click", () => this.fetchData());
+
+        // Potenza attiva: whole plant (VCOM) vs 36 inverters
+        this.scope = "plant";
+        const syncScope = () => {
+            const isPower = el("ana-metric-select").value === "Potenza attiva";
+            el("ana-scope-group").hidden = !isPower;
+            el("ana-inv-group").hidden = isPower && this.scope === "plant";
+        };
+        el("ana-metric-select").addEventListener("change", syncScope);
+        document.querySelectorAll(".ana-seg-btn").forEach(b => b.addEventListener("click", () => {
+            this.scope = b.dataset.scope;
+            document.querySelectorAll(".ana-seg-btn").forEach(x => x.classList.toggle("active", x === b));
+            syncScope();
+            this.fetchData();
+        }));
+        syncScope();
         
         el("ana-inv-all").addEventListener("change", (e) => {
             const checks = document.querySelectorAll(".ana-inv-check");
@@ -1806,9 +1822,13 @@ class AnalyticsManager {
         
         const selectedInverters = Array.from(document.querySelectorAll(".ana-inv-check:checked")).map(c => c.value);
         const invParam = el("ana-inv-all").checked ? "" : selectedInverters.join(",");
+        const isPower = metric === "Potenza attiva";
+        const t0 = el("ana-start-time").value || "00:00";
+        const t1 = el("ana-end-time").value || "23:59";
         
         try {
-            const url = `/api/analytics/data?metric=${encodeURIComponent(metric)}&start=${start}&end=${end}&inverters=${invParam}`;
+            let url = `/api/analytics/data?metric=${encodeURIComponent(metric)}&start=${start}&end=${end}&inverters=${invParam}`;
+            if (isPower) url += `&scope=${this.scope}&t0=${t0}&t1=${t1}`;
             const resp = await fetch(url);
             const data = await resp.json();
             
@@ -1823,7 +1843,7 @@ class AnalyticsManager {
             alert("Failed to fetch analytics data: " + err);
         } finally {
             btn.disabled = false;
-            btn.textContent = "Generate Analysis";
+            btn.textContent = "Genera Analisi";
         }
     }
 
@@ -1835,7 +1855,17 @@ class AnalyticsManager {
             name: s.name,
             data: s.data.map((val, i) => [timestamps[i], val])
         }));
-        
+        const unit = data.unit || "";
+        const many = series.length > 12;
+        this.chart.updateOptions({
+            yaxis: { title: { text: unit ? `Potenza [${unit}]` : 'Value' },
+                     labels: { formatter: v => v == null ? "" : (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)) } },
+            stroke: { curve: 'straight', width: many ? 1.2 : 2 },
+            colors: many ? series.map((_, i) => `hsl(${Math.round(i * 360 / series.length)},70%,60%)`) : ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'],
+            chart: { animations: { enabled: !many } },
+            tooltip: { theme: 'dark', shared: !many, x: { format: 'dd MMM HH:mm' },
+                       y: { formatter: v => v == null ? "—" : `${v.toFixed(1)} ${unit}`.trim() } }
+        }, false, false);
         this.chart.updateSeries(series);
     }
 
@@ -1872,8 +1902,9 @@ class AnalyticsManager {
 
         const avg = sum / count;
         
-        el("ana-stat-peak").textContent = peak === -Infinity ? "—" : peak.toFixed(1);
-        el("ana-stat-avg").textContent = avg.toFixed(1);
+        const u = data.unit ? " " + data.unit : "";
+        el("ana-stat-peak").textContent = peak === -Infinity ? "—" : peak.toFixed(1) + u;
+        el("ana-stat-avg").textContent = avg.toFixed(1) + u;
         el("ana-stat-points").textContent = count.toLocaleString();
     }
 }

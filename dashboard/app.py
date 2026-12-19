@@ -697,14 +697,21 @@ async def get_analytics_data(
     metric: str, 
     start: str, 
     end: str, 
-    inverters: str = None, 
+    inverters: str = None,
+    scope: str = None,
+    t0: str = None,
+    t1: str = None,
     _: None = Depends(require_auth)
 ):
-    """Fetch historical data for charting."""
+    """Fetch historical data for charting.
+    Potenza attiva + scope=plant|inverters -> kW series (VCOM plant total or 36 inverters)."""
     try:
-        from db.db_manager import get_metric_history
-        
+        from db.db_manager import get_metric_history, get_active_power_history
+
         inv_list = [i.strip() for i in inverters.split(",") if i and i.strip()] if inverters else None
+        if metric == "Potenza attiva" and scope in ("plant", "inverters"):
+            data = await asyncio.to_thread(get_active_power_history, scope, start, end, t0, t1, inv_list)
+            return JSONResponse(data)
         data = await asyncio.to_thread(get_metric_history, metric, start, end, inv_list)
 
         return JSONResponse(data)

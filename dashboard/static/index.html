@@ -467,15 +467,22 @@
             <label>Metrica</label>
             <select id="ana-metric-select"></select>
           </div>
-          <div class="filter-group">
-            <label>Data Inizio</label>
-            <input type="date" id="ana-start-date">
+          <div class="filter-group" id="ana-scope-group" hidden>
+            <label>Vista</label>
+            <div class="ana-seg" role="group">
+              <button type="button" class="ana-seg-btn active" data-scope="plant">Impianto (VCOM)</button>
+              <button type="button" class="ana-seg-btn" data-scope="inverters">36 Inverter</button>
+            </div>
           </div>
           <div class="filter-group">
-            <label>Data Fine</label>
-            <input type="date" id="ana-end-date">
+            <label>Inizio</label>
+            <div class="ana-dt"><input type="date" id="ana-start-date"><input type="time" id="ana-start-time" value="00:00"></div>
           </div>
           <div class="filter-group">
+            <label>Fine</label>
+            <div class="ana-dt"><input type="date" id="ana-end-date"><input type="time" id="ana-end-time" value="23:59"></div>
+          </div>
+          <div class="filter-group" id="ana-inv-group">
             <label>Inverter</label>
             <div id="ana-inv-list" class="multi-select-list">
             </div>
@@ -993,7 +1000,16 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=v10_lim_led" defer></script>
+  <style>
+    .ana-seg{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+    .ana-seg-btn{flex:1;padding:.5rem .4rem;background:transparent;color:var(--muted);border:0;cursor:pointer;font-size:.78rem;font-weight:600}
+    .ana-seg-btn + .ana-seg-btn{border-left:1px solid var(--border)}
+    .ana-seg-btn.active{background:#3b82f6;color:#fff}
+    .ana-dt{display:flex;gap:.4rem}
+    .ana-dt input[type=date]{flex:1 1 auto;min-width:0}
+    .ana-dt input[type=time]{flex:0 0 6.5rem}
+  </style>
+  <script src="/static/app.js?v=v11_ana_power" defer></script>
   <script src="/static/plant_map_surveyed.js?v=v9_scrollable_problems" defer></script>
   <script src="/static/power_limit_panel.js?v=3" defer></script>
 </body>

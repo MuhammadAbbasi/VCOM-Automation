@@ -1508,7 +1508,7 @@ def get_metric_history(metric_name: str, date_start: str, date_end: str, inverte
             col_names = [c[1] for c in cols_info]
             has_ora = "Ora" in col_names
             
-            order_clause = "ORDER BY _date ASC, Ora ASC" if has_ora else "ORDER BY _date ASC"
+            order_clause = "ORDER BY _date ASC, CAST(Ora AS REAL) ASC" if has_ora else "ORDER BY _date ASC"
             query = f'SELECT * FROM "{table_name}" WHERE _date >= ? AND _date <= ? {order_clause}'
             df = pd.read_sql_query(query, conn, params=(date_start, date_end))
             
@@ -1587,6 +1587,73 @@ def get_metric_history(metric_name: str, date_start: str, date_end: str, inverte
 
     except Exception as e:
         logger.error(f"Error fetching metric history: {e}")
+        return {"timestamps": [], "series": [], "error": str(e)}
+
+
+def _ora_to_hhmm(o) -> str:
+    """VCOM 'Ora' is H.MM (12.05 = 12:05), stored as REAL or TEXT."""
+    try:
+        f = float(o)
+        h = int(f)
+        m = int(round((f - h) * 100))
+        if m >= 60:
+            h, m = h + 1, m - 60
+        return f"{h:02d}:{m:02d}:00"
+    except (TypeError, ValueError):
+        return str(o)
+
+
+def get_active_power_history(scope: str, date_start: str, date_end: str,
+                             time_start: str = None, time_end: str = None,
+                             inverter_ids: list[str] = None, max_points: int = 1500) -> dict:
+    """Potenza attiva for the Analisi tab, in kW.
+
+    scope="plant":     whole plant from VCOM ("Potenza [kW]" in potenza_attiva, 5-min)
+    scope="inverters": AC power of each inverter ("Potenza AC (INV TXn-mm) [W]" in potenza_ac, 1-min)
+    The window runs from date_start+time_start to date_end+time_end. Long windows are
+    averaged into equal buckets so the chart stays under max_points per series.
+    """
+    conn = get_data_conn()
+    try:
+        if scope == "plant":
+            table, wanted = "potenza_attiva", {"Potenza [kW]": "Impianto (VCOM)"}
+            factor = 1.0
+        else:
+            table, factor = "potenza_ac", 0.001
+            ids = [i for i in (inverter_ids or []) if i and i.strip()] or INVERTER_IDS
+            wanted = {f"Potenza AC (INV {i}) [W]": i for i in ids}
+        cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+        wanted = {c: n for c, n in wanted.items() if c in cols}
+        if not wanted:
+            return {"timestamps": [], "series": [], "unit": "kW"}
+        sel = ", ".join(f'"{c}"' for c in wanted)
+        df = pd.read_sql_query(
+            f'SELECT _date, Ora, {sel} FROM "{table}" WHERE _date >= ? AND _date <= ?',
+            conn, params=(date_start, date_end))
+        if df.empty:
+            return {"timestamps": [], "series": [], "unit": "kW"}
+        df["ts"] = pd.to_datetime(df["_date"] + "T" + df["Ora"].map(_ora_to_hhmm), errors="coerce")
+        df = df.dropna(subset=["ts"]).drop_duplicates("ts", keep="last").set_index("ts").sort_index()
+        t0 = pd.Timestamp(f"{date_start}T{time_start or '00:00'}")
+        t1 = pd.Timestamp(f"{date_end}T{time_end or '23:59'}") + pd.Timedelta(seconds=59)
+        df = df.loc[t0:t1, list(wanted)].apply(pd.to_numeric, errors="coerce") * factor
+        if df.empty:
+            return {"timestamps": [], "series": [], "unit": "kW"}
+        step_min = 5 if scope == "plant" else 1
+        span_min = (df.index[-1] - df.index[0]).total_seconds() / 60
+        if span_min / step_min > max_points:
+            bucket = int(np.ceil(span_min / max_points / step_min)) * step_min
+            df = df.resample(f"{bucket}min").mean()
+            df = df.dropna(how="all")
+        df = df.round(1).replace([np.inf, -np.inf], np.nan)
+        return {
+            "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in df.index],
+            "series": [{"name": wanted[c], "data": [None if pd.isna(v) else float(v) for v in df[c]]}
+                       for c in wanted],
+            "unit": "kW",
+        }
+    except Exception as e:
+        logger.error(f"Error fetching active power history: {e}")
         return {"timestamps": [], "series": [], "error": str(e)}
 
 
