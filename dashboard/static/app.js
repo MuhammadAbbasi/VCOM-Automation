@@ -1883,7 +1883,7 @@ class AnalyticsManager {
               ];
         const palette = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4'];
         let k = 0;
-        const colors = meta.map((s, i) => s.limit
+        const colors = meta.map((s, i) => s.color ? s.color : s.limit
             ? (s.inverters && s.inverters.length === 1 ? '#ef4444' : '#f59e0b')
             : (many ? `hsl(${Math.round(i * 360 / nMain)},70%,60%)` : palette[k++ % palette.length]));
         this.renderChart({

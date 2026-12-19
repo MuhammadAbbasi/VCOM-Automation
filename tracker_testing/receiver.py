@@ -236,6 +236,28 @@ def handle_plant_live(payload):
     tmp = PLANT_LIVE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     tmp.replace(PLANT_LIVE_FILE)
+    try:
+        _record_plant_power(payload)
+    except Exception as e:
+        logging.warning(f"[PLANT LIVE] power history not recorded: {e}")
+
+
+def _record_plant_power(payload):
+    """Logger4000 plant/TX active power every minute -> power_limit_history.db (Analisi overlay)."""
+    import sqlite3
+    ts = (payload.get("timestamp") or datetime.now().isoformat(timespec="seconds"))[:19]
+    txs = {t.get("tx"): t for t in payload.get("transformers") or []}
+    kw = lambda n: (txs.get(n) or {}).get("kw")
+    ok = sum(1 for t in txs.values() if not t.get("error") and t.get("kw") is not None)
+    con = sqlite3.connect(ROOT_DIR / "db" / "power_limit_history.db", timeout=10)
+    try:
+        con.execute("""CREATE TABLE IF NOT EXISTS plant_power (
+            ts TEXT PRIMARY KEY, total_kw REAL, tx1_kw REAL, tx2_kw REAL, tx3_kw REAL, tx_ok INTEGER)""")
+        con.execute("INSERT OR REPLACE INTO plant_power VALUES (?,?,?,?,?,?)",
+                    (ts, payload.get("total_kw"), kw("TX1"), kw("TX2"), kw("TX3"), ok))
+        con.commit()
+    finally:
+        con.close()
 
 
 # --- Active Power Limit (Logger4000 TX1-TX3) ---

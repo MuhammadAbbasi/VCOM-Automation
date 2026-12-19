@@ -1390,7 +1390,12 @@ def get_available_dates() -> list[str]:
                 pass
 
         try:
-            rows = conn.execute('SELECT DISTINCT date FROM corrente_dc').fetchall()
+            # skip-scan on idx_dc_date: one index seek per date instead of reading the whole
+            # (multi-GB) index, which took minutes on a cold cache
+            rows = conn.execute(
+                "WITH RECURSIVE d(x) AS (SELECT MIN(date) FROM corrente_dc "
+                "UNION ALL SELECT (SELECT MIN(date) FROM corrente_dc WHERE date > x) FROM d WHERE x IS NOT NULL) "
+                "SELECT x FROM d WHERE x IS NOT NULL").fetchall()
             dates.update(r[0] for r in rows if r[0])
         except Exception:
             pass
@@ -1603,7 +1608,7 @@ def _ora_to_hhmm(o) -> str:
         return str(o)
 
 
-VCOM_LIMIT_COL = "Valore nominale della potenza attiva (gestore di rete) [%]"
+VCOM_LIMIT_COL = "Potenza attiva [%]"   # plant-level active power limit in VCOM (87.6 standard)
 POWER_LIMIT_HISTORY_DB = DB_DIR / "power_limit_history.db"
 
 
@@ -1618,6 +1623,54 @@ def _points(sr: "pd.Series", max_points: int) -> list:
 def _const_suffix(pts: list) -> str:
     vals = {v for _, v in pts}
     return f" {vals.pop():.1f} %" if len(vals) == 1 else " [%]"
+
+
+def _read_history(sql: str, params: list) -> "pd.DataFrame":
+    if not POWER_LIMIT_HISTORY_DB.exists():
+        return pd.DataFrame()
+    try:
+        hc = sqlite3.connect(f"file:{POWER_LIMIT_HISTORY_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            return pd.read_sql_query(sql, hc, params=params)
+        finally:
+            hc.close()
+    except Exception as e:      # table not created yet / file busy
+        logger.debug(f"[DB] power limit history: {e}")
+        return pd.DataFrame()
+
+
+def _logger_plant_series(t0, t1, max_points: int) -> list:
+    """Logger4000 overlay for the plant view: total kW (1-min live feed, else 15-min sum of the
+    36 inverters) and the limit ratio all inverters follow (median), plus the lowest inverter
+    when one is off the common value."""
+    out = []
+    a, b = t0.strftime("%Y-%m-%dT%H:%M:%S"), t1.strftime("%Y-%m-%dT%H:%M:%S")
+    live = _read_history("SELECT ts, total_kw FROM plant_power WHERE ts >= ? AND ts <= ? AND tx_ok = 3", [a, b])
+    inv = _read_history("SELECT ts, ratio_pct, kw FROM power_limit_history WHERE ts >= ? AND ts <= ?", [a, b])
+    kw = pd.Series(dtype=float)
+    if not live.empty:
+        kw = live.assign(ts=pd.to_datetime(live.ts, errors="coerce")).dropna(subset=["ts"]).set_index("ts")["total_kw"]
+    if not inv.empty:
+        inv["ts"] = pd.to_datetime(inv.ts, errors="coerce")
+        g = inv.dropna(subset=["ts"]).groupby("ts")
+        s15 = g["kw"].agg(lambda x: x.sum() if x.notna().sum() == 36 else np.nan)
+        if not kw.empty:
+            s15 = s15[s15.index < kw.index.min()]
+        kw = pd.concat([s15, kw]).sort_index()
+    pts = _points(kw.astype(float), max_points)
+    if pts:
+        out.append({"name": "Logger4000 (36 inv.)", "unit": "kW", "color": "#a855f7", "points": pts})
+    if not inv.empty:
+        g = inv.dropna(subset=["ts"]).groupby("ts")["ratio_pct"]
+        med, low = g.median(), g.min()
+        pts = _points(med, max_points)
+        if pts:
+            out.append({"name": f"Limite Logger4000{_const_suffix(pts)}", "unit": "%", "limit": True,
+                        "color": "#a855f7", "points": pts})
+        if ((med - low) > 0.05).any():
+            out.append({"name": "Logger4000 inverter più basso [%]", "unit": "%", "limit": True,
+                        "color": "#ef4444", "points": _points(low, max_points)})
+    return out
 
 
 def _power_limit_series(conn, t0, t1, inverter_ids: list, max_points: int) -> list:
@@ -1672,7 +1725,7 @@ def _power_limit_series(conn, t0, t1, inverter_ids: list, max_points: int) -> li
         sr = pd.to_numeric(sr, errors="coerce").loc[t0:t1]
         pts = _points(sr, max_points)
         if pts:
-            out.append({"name": f"Limite potenza attiva (VCOM){_const_suffix(pts)}", "unit": "%",
+            out.append({"name": f"Potenza attiva VCOM{_const_suffix(pts)}", "unit": "%", "color": "#f59e0b",
                         "limit": True, "points": pts})
     return out
 
@@ -1724,6 +1777,8 @@ def get_active_power_history(scope: str, date_start: str, date_end: str,
                   for c in wanted]
         ids = list(wanted.values()) if scope != "plant" else []
         limits = _power_limit_series(conn, t0, t1, ids, max_points)
+        if scope == "plant":
+            limits = _logger_plant_series(t0, t1, max_points) + limits
         return {
             "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in df.index],
             "series": series + limits,
