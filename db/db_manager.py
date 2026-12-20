@@ -1652,8 +1652,34 @@ def _inv_label(invs: list) -> str:
     parts = []
     for tx in sorted(by_tx):
         ids = sorted(by_tx[tx])
-        parts.append(tx if len(ids) == 12 else ", ".join(ids))
+        if len(ids) == 12:
+            parts.append(tx)
+        elif len(ids) >= 7:
+            miss = [f"{tx}-{n:02d}" for n in range(1, 13) if f"{tx}-{n:02d}" not in ids]
+            parts.append(f"{tx} (escl. {', '.join(miss)})")
+        else:
+            parts.append(", ".join(ids))
     return " + ".join(parts)
+
+
+DEVIATION_COLORS = ["#ef4444", "#22d3ee", "#f472b6", "#84cc16", "#e879f9", "#fb923c"]
+
+
+def _deviation_events(dev: "pd.Series", vals: "pd.Series", label: str) -> list:
+    """Contiguous periods (15-min readings) where a running group reads another value than the
+    majority -> [{start, end, text}] for a shaded band on the chart."""
+    out, start, prev, v0 = [], None, None, None
+    step = pd.Timedelta(minutes=16)
+    for t in list(dev.index[dev]) + [None]:
+        if start is not None and (t is None or t - prev > step or round(vals[t], 1) != v0):
+            out.append({"start": start.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "end": (prev + pd.Timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%S"),
+                        "text": f"{label} {v0:g} %"})
+            start = None
+        if t is not None and start is None:
+            start, v0 = t, round(vals[t], 1)
+        prev = t
+    return out
 
 
 def _read_history(sql: str, params: list) -> "pd.DataFrame":
@@ -1720,8 +1746,18 @@ def _logger_plant_series(t0, t1) -> list:
         out.append({"name": f"Limite Logger4000{_const_suffix(med)}", "unit": "%", "limit": True,
                     "color": "#a855f7", "sr": med, "hold": 16})
         if (far["d"] > 0.05).any():
+            # bands naming which inverters were off the common value, and at what value
+            off = inv.assign(v=inv["ratio_pct"].round(1), m=inv["ts"].map(med).round(1))
+            off = off[off["v"].notna() & (off["v"] != off["m"])]
+            per = off.groupby(["ts", "v"])["inverter_id"].agg(lambda x: _inv_label(sorted(x))).reset_index()
+            all_ts = pd.Index(sorted(inv["ts"].unique()))
+            events = []
+            for (v, label), grp in per.groupby(["v", "inverter_id"]):
+                dev = pd.Series(all_ts.isin(grp["ts"]), index=all_ts)
+                events += _deviation_events(dev, pd.Series(v, index=all_ts), label)
             out.append({"name": "Logger4000 inverter diverso [%]", "unit": "%", "limit": True,
-                        "color": "#ef4444", "sr": far["ratio_pct"].where(far["d"] > 0.05), "hold": 16})
+                        "color": "#ef4444", "sr": far["ratio_pct"].where(far["d"] > 0.05), "hold": 16,
+                        "events": sorted(events, key=lambda e: e["start"])})
     return out
 
 
@@ -1748,12 +1784,24 @@ def _power_limit_series(conn, t0, t1, inverter_ids: list) -> list:
                 dev = w[inv].notna() & major.notna() & (w[inv] != major)
                 key = tuple(zip(w.index[dev], w[inv][dev]))
                 groups.setdefault(key, []).append(inv)
-            for invs in sorted(groups.values(), key=len, reverse=True):
+            k = 0
+            for key, invs in sorted(groups.items(), key=lambda kv: len(kv[1]), reverse=True):
                 sr = w[invs].median(axis=1)
                 if sr.dropna().empty:
                     continue
-                out.append({"name": f"Limite {_inv_label(invs)}{_const_suffix(sr)}", "unit": "%", "limit": True,
-                            "inverters": invs, "sr": sr, "hold": 16})
+                label = _inv_label(invs)
+                e = {"name": f"Limite {label}{_const_suffix(sr)}", "unit": "%", "limit": True,
+                     "inverters": invs, "sr": sr, "hold": 16}
+                if key:               # differs from the majority at some time
+                    e["color"] = DEVIATION_COLORS[k % len(DEVIATION_COLORS)]; k += 1
+                    dev = pd.Series(False, index=w.index)
+                    dev[[t for t, _ in key]] = True
+                    e["events"] = _deviation_events(dev, sr, label)
+                else:
+                    e["color"] = "#f59e0b"
+                    e["main"] = True
+                out.append(e)
+            out.sort(key=lambda e: bool(e.get("main")))   # main line drawn last = on top
             first = wide.index.min()
             if first <= t0:
                 return out
@@ -1831,12 +1879,15 @@ def get_active_power_history(scope: str, date_start: str, date_end: str,
 
         series = [{"name": wanted[c], "unit": "kW", "data": _on_grid(df[c], grid, bucket, step - 1 if step > 1 else 0)}
                   for c in wanted] if not df.empty else []
+        events = []
         for e in extra:
             sr = e.pop("sr")
             e["data"] = _on_grid(sr, grid, bucket, e.pop("hold", 0))
+            events += [dict(ev, color=e.get("color", "#ef4444")) for ev in e.pop("events", [])]
         return {
             "timestamps": [t.strftime("%Y-%m-%dT%H:%M:%S") for t in grid],
             "series": series + extra,
+            "events": events,          # limit deviations of running inverters -> shaded bands
             "unit": "kW",
         }
     except Exception as e:

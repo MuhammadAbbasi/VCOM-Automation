@@ -1894,6 +1894,13 @@ class AnalyticsManager {
                       dashArray: meta.map(s => s.limit ? 6 : 0) },
             colors,
             chart: { animations: { enabled: !many } },
+            // limit deviation of running inverters (e.g. TX3 at 100 %): shaded band + label
+            annotations: { xaxis: (data.events || []).map(ev => ({
+                x: new Date(ev.start).getTime(), x2: new Date(ev.end).getTime(),
+                fillColor: ev.color, opacity: 0.18, borderColor: ev.color,
+                label: { text: ev.text, orientation: 'horizontal', position: 'top',
+                         borderColor: ev.color, style: { background: ev.color, color: '#fff', fontSize: '11px' } }
+            })) },
             tooltip: { theme: 'dark', shared: true, intersect: false,
                        custom: ({ dataPointIndex: i, w }) => this.tooltipHtml(i, w, meta, colors, unit) }
         });
