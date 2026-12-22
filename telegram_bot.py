@@ -774,61 +774,87 @@ def build_inverter_limit(name: str) -> str:
     return "\n".join(lines)
 
 
+CABIN_IT = {"TX1": "Est", "TX2": "Centro", "TX3": "Ovest"}
+
+
 def build_limitation_message() -> str:
-    """/limitation — plant limit now and the limit of every inverter."""
+    """/limitation — plant limit now and the limit of every inverter.
+
+    Laid out for a phone: short lines, one line per TX, and the per-inverter
+    grid (3 per row) only for a TX whose inverters are not all the same.
+    """
     from collections import Counter
     L = _power_limit_latest()
     if not L:
         return "⚠️ Nessun dato sul limite di potenza."
     ref, std = L.get("ppc_limit_pct"), L.get("standard_limit_pct", 87.6)
     invs = L.get("inverters") or []
-    lines = ["⚡ *Limite di potenza — impianto*", "━━━━━━━━━━━━━━━━━━━"]
+    ts = str(L.get("timestamp", "")).replace("T", " ")
+    lines = ["⚡ *Limite di potenza*", "━━━━━━━━━━━━━━"]
     if L.get("curtailment_active"):
         since = str(L.get("curtailment_since") or "")[11:16]
-        lines.append(f"*Limite impianto:* {ref:.1f} % 🟠 limitazione esterna PPC" + (f" dalle {since}" if since else ""))
+        lines.append(f"🎯 *Impianto:* {ref:.1f} %")
+        lines.append("🟠 limitazione esterna PPC" + (f" dalle {since}" if since else ""))
         lines.append(f"(standard {std:.1f} %)")
     elif ref is not None:
-        lines.append(f"*Limite impianto:* {ref:.1f} % (standard)")
-    lines.append(f"*Lettura:* {str(L.get('timestamp', '')).replace('T', ' ')[:16]} · "
-                 f"{L.get('total_active_power_kw', 0):.0f} kW")
+        lines.append(f"🎯 *Impianto:* {ref:.1f} % (standard)")
+    lines.append(f"🕐 {ts[11:16]} · {L.get('total_active_power_kw', 0):.0f} kW")
+
+    # one line per TX with a coloured dot
     lines.append("")
+    mixed = []
+    worst = {"problem": 3, "recovering": 2, "confirming": 1}
     for tx in ("TX1", "TX2", "TX3"):
         rows = [i for i in invs if i.get("tx") == tx]
-        prod = [round(i["limit_ratio_pct"], 1) for i in rows if i.get("running") and i.get("limit_ratio_pct") is not None]
-        other = len(rows) - len(prod)
-        part = " · ".join(f"{n}/{len(rows)} a {v:.1f}%" for v, n in Counter(prod).most_common()) or "nessun inverter in produzione"
-        lines.append(f"*{tx}:* {part}" + (f" · {other} a riposo / senza dato" if other and prod else ""))
-    # every producing inverter whose value differs, grouped by TX and value, with its alert state
-    lines.append("")
+        prod = [i for i in rows if i.get("running") and i.get("limit_ratio_pct") is not None]
+        vals = Counter(round(i["limit_ratio_pct"], 1) for i in prod)
+        off = [i for i in prod if ref is not None and abs(i["limit_ratio_pct"] - ref) > 0.05]
+        st = max((i.get("state") or "ok" for i in off), key=lambda s: worst.get(s, 0), default="ok")
+        dot = "⚪" if not prod else "🟢" if not off else {"problem": "🔴", "recovering": "🟠"}.get(st, "🟡")
+        part = ", ".join(f"{n}/{len(rows)} a {v:.1f}%" for v, n in vals.most_common()) or "a riposo"
+        lines.append(f"{dot} *{tx}* {CABIN_IT[tx]}: {part}")
+        if len(vals) > 1 or (prod and len(prod) < len(rows)):
+            mixed.append(tx)
+
+    # who does not follow, one short block per group
     diff = {}
     for i in invs:
         r = i.get("limit_ratio_pct")
         if ref is not None and i.get("running") and r is not None and abs(r - ref) > 0.05:
             diff.setdefault((i.get("tx"), round(r, 1)), []).append(i)
+    lines.append("")
     if diff:
-        lines.append(f"*Non seguono {ref:.1f} %:*")
+        lines.append(f"🚨 *Non seguono {ref:.1f} %*")
         for (tx, r), rows in sorted(diff.items()):
             total = sum(1 for i in invs if i.get("tx") == tx)
             names = (f"{tx}: tutti i {total}" if len(rows) == total
                      else ", ".join(f"{tx}-INV{i.get('num', 0):02d}" for i in sorted(rows, key=lambda i: i.get("num") or 0)))
             st = rows[0].get("state") or "ok"
             since = str(rows[0].get("state_since") or "")[11:16]
-            lines.append(f"• {names} a {r:.1f}% — {LIMIT_STATE_IT.get(st, st)}"
+            lines.append(f"• {names} → *{r:.1f}%*")
+            lines.append(f"   {LIMIT_STATE_IT.get(st, st)}"
                          + (f" dalle {since}" if since and st in ("problem", "recovering") else "")
-                         + (" (in attesa della 3ª lettura)" if st == "confirming" else ""))
+                         + (" (attesa 3ª lettura)" if st == "confirming" else ""))
     elif ref is not None:
-        lines.append(f"✅ Tutti gli inverter in produzione seguono {ref:.1f} %")
-    lines += ["", "*Ogni inverter* (valore letto; · = a riposo, -- = nessun dato):", "```"]
-    for tx in ("TX1", "TX2", "TX3"):
-        rows = sorted((i for i in invs if i.get("tx") == tx), key=lambda i: i.get("num") or 0)
-        cells = []
-        for i in rows:
-            r = i.get("limit_ratio_pct")
-            v = "  -- " if r is None else f"{r:5.1f}"
-            cells.append(f"{i.get('num', 0):02d} {v}{' ' if i.get('running') else '·'}")
-        for k in range(0, len(cells), 4):
-            lines.append(f"{tx if k == 0 else '   '}  " + "  ".join(cells[k:k + 4]))
-    lines.append("```")
+        lines.append(f"✅ Tutti seguono {ref:.1f} %")
+
+    # per-inverter grid only where the TX is not uniform: 3 per row fits a phone
+    if mixed:
+        lines += ["", "*Dettaglio* (· a riposo, -- nessun dato)", "```"]
+        for tx in mixed:
+            rows = sorted((i for i in invs if i.get("tx") == tx), key=lambda i: i.get("num") or 0)
+            cells = []
+            for i in rows:
+                r = i.get("limit_ratio_pct")
+                v = "  --" if r is None else f"{r:5.1f}"
+                cells.append(f"{i.get('num', 0):02d} {v}{' ' if i.get('running') else '·'}")
+            lines.append(tx)
+            for k in range(0, len(cells), 3):
+                lines.append(" ".join(cells[k:k + 3]).rstrip())
+        lines.append("```")
+    else:
+        lines += ["", "_Stesso valore su tutti gli inverter di ogni TX._",
+                  "_Un inverter: /inverter TX3-INV01_"]
     return "\n".join(lines)
 
 
