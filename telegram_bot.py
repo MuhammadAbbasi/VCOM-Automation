@@ -720,6 +720,118 @@ def build_inverter_detail(data: dict, name: str) -> str:
     return "\n".join(lines)
 
 
+# ── Active Power Limit (Logger4000, written by tracker_testing/receiver.py) ──
+POWER_LIMIT_FILE = ROOT / "db" / "power_limit.json"
+LIMIT_STATE_IT = {"ok": "🟢 OK", "confirming": "🟡 da confermare", "problem": "🔴 PROBLEMA",
+                  "recovering": "🟠 in rientro (1 lettura corretta)"}
+
+
+def _power_limit_latest() -> dict:
+    try:
+        return json.loads(POWER_LIMIT_FILE.read_text(encoding="utf-8")).get("latest") or {}
+    except Exception:
+        return {}
+
+
+def _parse_inverter(name: str):
+    """'TX3-01', 'TX3-INV01', 'INV TX3-01' → ('TX3', 1)"""
+    import re
+    m = re.search(r"TX\s*([123])\D*?(\d{1,2})\s*$", name.strip().upper())
+    return (f"TX{m.group(1)}", int(m.group(2))) if m else None
+
+
+def build_inverter_limit(name: str) -> str:
+    """Limit block appended to /inverter."""
+    L = _power_limit_latest()
+    key = _parse_inverter(name)
+    inv = next((i for i in L.get("inverters", []) if key and i.get("tx") == key[0] and i.get("num") == key[1]), None)
+    if not inv:
+        return "\n⚡ *Limite di potenza:* nessun dato dal Logger4000"
+    ref = L.get("ppc_limit_pct")
+    en = inv.get("limit_enabled")
+    ratio = inv.get("limit_ratio_pct")
+    state = inv.get("state") or "ok"
+    since = inv.get("state_since") or ""
+    kw = inv.get("active_power_kw")
+    lines = ["", f"⚡ *Limite di potenza — {key[0]}-INV{key[1]:02d}*",
+             f"*Active Power Limit:* {'abilitato' if en else 'disabilitato' if en is False else 'n/d'}"]
+    if ratio is not None:
+        lines.append(f"*Active Power Limit Ratio:* {ratio:.1f} %")
+    else:
+        last = inv.get("last_real_ratio")
+        lines.append("*Active Power Limit Ratio:* n/d in questa lettura"
+                     + (f" (ultimo valore reale {last:.1f} %)" if last is not None else ""))
+    if ref is not None:
+        lines.append(f"*Limite di riferimento:* {ref:.1f} %"
+                     + (" (limitazione esterna PPC)" if L.get("curtailment_active") else " (standard)"))
+    lines.append(f"*Stato limite:* {LIMIT_STATE_IT.get(state, state)}"
+                 + (f" dalle {since[11:16]}" if since and state in ("problem", "recovering") else ""))
+    if inv.get("detail") and state != "ok":
+        lines.append(f"  {inv['detail']}")
+    lines.append(f"*Stato inverter:* {inv.get('device_status') or 'n/d'}"
+                 + (f" · {kw:.0f} kW" if kw is not None else ""))
+    lines.append(f"Lettura Logger4000 delle {str(L.get('timestamp', ''))[11:16]}")
+    return "\n".join(lines)
+
+
+def build_limitation_message() -> str:
+    """/limitation — plant limit now and the limit of every inverter."""
+    from collections import Counter
+    L = _power_limit_latest()
+    if not L:
+        return "⚠️ Nessun dato sul limite di potenza."
+    ref, std = L.get("ppc_limit_pct"), L.get("standard_limit_pct", 87.6)
+    invs = L.get("inverters") or []
+    lines = ["⚡ *Limite di potenza — impianto*", "━━━━━━━━━━━━━━━━━━━"]
+    if L.get("curtailment_active"):
+        since = str(L.get("curtailment_since") or "")[11:16]
+        lines.append(f"*Limite impianto:* {ref:.1f} % 🟠 limitazione esterna PPC" + (f" dalle {since}" if since else ""))
+        lines.append(f"(standard {std:.1f} %)")
+    elif ref is not None:
+        lines.append(f"*Limite impianto:* {ref:.1f} % (standard)")
+    lines.append(f"*Lettura:* {str(L.get('timestamp', '')).replace('T', ' ')[:16]} · "
+                 f"{L.get('total_active_power_kw', 0):.0f} kW")
+    lines.append("")
+    for tx in ("TX1", "TX2", "TX3"):
+        rows = [i for i in invs if i.get("tx") == tx]
+        prod = [round(i["limit_ratio_pct"], 1) for i in rows if i.get("running") and i.get("limit_ratio_pct") is not None]
+        other = len(rows) - len(prod)
+        part = " · ".join(f"{n}/{len(rows)} a {v:.1f}%" for v, n in Counter(prod).most_common()) or "nessun inverter in produzione"
+        lines.append(f"*{tx}:* {part}" + (f" · {other} a riposo / senza dato" if other and prod else ""))
+    # every producing inverter whose value differs, grouped by TX and value, with its alert state
+    lines.append("")
+    diff = {}
+    for i in invs:
+        r = i.get("limit_ratio_pct")
+        if ref is not None and i.get("running") and r is not None and abs(r - ref) > 0.05:
+            diff.setdefault((i.get("tx"), round(r, 1)), []).append(i)
+    if diff:
+        lines.append(f"*Non seguono {ref:.1f} %:*")
+        for (tx, r), rows in sorted(diff.items()):
+            total = sum(1 for i in invs if i.get("tx") == tx)
+            names = (f"{tx}: tutti i {total}" if len(rows) == total
+                     else ", ".join(f"{tx}-INV{i.get('num', 0):02d}" for i in sorted(rows, key=lambda i: i.get("num") or 0)))
+            st = rows[0].get("state") or "ok"
+            since = str(rows[0].get("state_since") or "")[11:16]
+            lines.append(f"• {names} a {r:.1f}% — {LIMIT_STATE_IT.get(st, st)}"
+                         + (f" dalle {since}" if since and st in ("problem", "recovering") else "")
+                         + (" (in attesa della 3ª lettura)" if st == "confirming" else ""))
+    elif ref is not None:
+        lines.append(f"✅ Tutti gli inverter in produzione seguono {ref:.1f} %")
+    lines += ["", "*Ogni inverter* (valore letto; · = a riposo, -- = nessun dato):", "```"]
+    for tx in ("TX1", "TX2", "TX3"):
+        rows = sorted((i for i in invs if i.get("tx") == tx), key=lambda i: i.get("num") or 0)
+        cells = []
+        for i in rows:
+            r = i.get("limit_ratio_pct")
+            v = "  -- " if r is None else f"{r:5.1f}"
+            cells.append(f"{i.get('num', 0):02d} {v}{' ' if i.get('running') else '·'}")
+        for k in range(0, len(cells), 4):
+            lines.append(f"{tx if k == 0 else '   '}  " + "  ".join(cells[k:k + 4]))
+    lines.append("```")
+    return "\n".join(lines)
+
+
 def build_peak_message(data: dict) -> str:
     h = data.get("macro_health", {})
     peak_mw   = h.get("peak_power_mw")
@@ -1004,7 +1116,8 @@ HELP_TEXT = (
     "⚡ /peak — Potenza picco odierna e orario\n\n"
     "*Analisi Inverter*\n"
     "🔌 /inverters — Matrice salute tutti i 36 inverter\n"
-    "🔍 /inverter TX1-03 — Analisi dettagliata inverter\n"
+    "🔍 /inverter TX1-03 — Analisi dettagliata inverter (anche limite di potenza)\n"
+    "⚡ /limitation — Limite impianto e limite di ogni inverter\n"
     "📊 /compare — Confronto TX1 vs TX2 vs TX3\n"
     "📈 /pr — Performance Ratio per trasformatore\n"
     "📈 /pr\\_inverter — PR per ogni singolo inverter\n\n"
@@ -1075,6 +1188,7 @@ class TelegramBot:
             {"command": "daily",           "description": "📅 Report energia giornaliero"},
             {"command": "week",            "description": "📆 Storico produzione 7 giorni"},
             {"command": "inverters",       "description": "🔌 Matrice salute tutti gli inverter"},
+            {"command": "limitation",      "description": "⚡ Limite di potenza impianto e inverter"},
             {"command": "compare",         "description": "📊 Confronto TX1 vs TX2 vs TX3"},
             {"command": "pr",              "description": "📈 PR per trasformatore"},
             {"command": "pr_inverter",     "description": "📈 PR per ogni singolo inverter"},
@@ -1244,10 +1358,11 @@ def main() -> None:
                             bot.send_message(chat_id, "Utilizzo: `/inverter TX1-03`")
                         else:
                             data = get_latest_dashboard_json()
-                            bot.send_message(
-                                chat_id,
-                                build_inverter_detail(data, parts[1].strip()) if data else "⚠️ No data.",
-                            )
+                            detail = build_inverter_detail(data, parts[1].strip()) if data else "⚠️ No data."
+                            bot.send_message(chat_id, detail + "\n" + build_inverter_limit(parts[1].strip()))
+
+                    elif cmd == "/limitation":
+                        bot.send_message(chat_id, build_limitation_message())
 
                     elif cmd == "/peak":
                         data = get_latest_dashboard_json()

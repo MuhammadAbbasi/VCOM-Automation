@@ -15,7 +15,7 @@ BROKER_IP = "localhost"  # Change to the broker's IP if not running locally
 TOPIC_REQUEST = "telemetry/plant/sync/request"
 TOPIC_ACK = "telemetry/plant/sync/ack"
 TOPIC_HEARTBEAT = "telemetry/plant/heartbeat"
-TOPIC_POWER_LIMIT = "telemetry/plant/power_limit"   # Logger4000 Active Power Limit (PPC), every 15 min
+TOPIC_POWER_LIMIT = "telemetry/plant/power_limit"   # Logger4000 Active Power Limit (PPC), every 5 min
 TOPIC_PLANT_LIVE = "telemetry/plant/live"           # Logger4000 AC power + string currents, every minute
 
 # Ensure log directory exists
@@ -263,7 +263,6 @@ def _record_plant_power(payload):
 # --- Active Power Limit (Logger4000 TX1-TX3) ---
 POWER_LIMIT_FILE = ROOT_DIR / "db" / "power_limit.json"   # single file: latest reading + recent events
 POWER_LIMIT_MAX_EVENTS = 200
-POWER_LIMIT_REMIND_S = 2 * 3600                           # repeat open critical problems every 2 h
 
 PL_STATUS_IT = {
     "not_following_ppc": "NON segue il limite PPC",
@@ -326,11 +325,37 @@ def _record_power_limit_history(payload):
         con.close()
 
 
+def _send_group_photo(caption: str, b64: str, filename: str | None):
+    """Screenshot + caption to the main group. Telegram captions stop at 1024 characters."""
+    import base64
+    import requests
+    settings_path = ROOT_DIR / "user_settings.json"
+    config = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
+    tg = config.get("telegram", {})
+    if not tg.get("enabled") or not tg.get("bot_token") or not tg.get("chat_id"):
+        logging.info("[POWER LIMIT] Telegram disabled / not configured — alert not sent")
+        return False
+    long_text = len(caption) > 1000
+    resp = requests.post(f"https://api.telegram.org/bot{tg['bot_token']}/sendPhoto",
+                         data={"chat_id": tg["chat_id"], "parse_mode": "HTML",
+                               "caption": (filename or "") if long_text else caption},
+                         files={"photo": (filename or "screenshot.jpg", base64.b64decode(b64), "image/jpeg")},
+                         timeout=60)
+    resp.raise_for_status()
+    if long_text:
+        _send_group_telegram(caption)
+    return True
+
+
+def _plain(html: str) -> str:
+    return html.replace("<b>", "").replace("</b>", "").replace("\n", " ").strip()
+
+
 def handle_power_limit(payload):
-    """Store the reading in db/power_limit.json, detect changes, alert on Telegram.
-    PPC limit = value all inverters follow; standard 87.6 %.  Another value on all
-    inverters = external curtailment (warning on start / change / end).
-    Problem   = inverter not following it / no communication / stopped (needs a human now)."""
+    """Store the reading in db/power_limit.json and send the Telegram alerts it carries.
+    The logger PC (power_limit_sync.py + alerts.py) decides every alert: states per inverter,
+    3 wrong readings in a row to alert, 2 right ones to resolve, grouped texts (TX3-INV01 /
+    "TX3: tutti i 12 inverter"), reminders, curtailment. Each alert may carry one screenshot."""
     now = datetime.now()
     try:
         _record_power_limit_history(payload)
@@ -340,49 +365,16 @@ def handle_power_limit(payload):
         state = json.loads(POWER_LIMIT_FILE.read_text(encoding="utf-8")) if POWER_LIMIT_FILE.exists() else {}
     except Exception:
         state = {}
-    prev = state.get("latest") or {}
-    key = lambda p: f"{p.get('tx')}|{p.get('inverter')}|{p.get('status')}"
-    prev_problems = {key(p): p for p in prev.get("problems", [])}
-    cur_problems = {key(p): p for p in payload.get("problems", [])}
-    new = [p for k, p in cur_problems.items() if k not in prev_problems]
-    resolved = [p for k, p in prev_problems.items() if k not in cur_problems]
-    ppc_old, ppc_new = prev.get("ppc_limit_pct"), payload.get("ppc_limit_pct")
-    std = payload.get("standard_limit_pct", 87.6)
-    curt_old, curt_new = bool(prev.get("curtailment_active")), bool(payload.get("curtailment_active"))
-    curt_start = bool(prev) and curt_new and not curt_old
-    curt_end = bool(prev) and curt_old and not curt_new
-    ppc_changed = (bool(prev) and curt_old and curt_new and ppc_new is not None and ppc_old is not None
-                   and abs(ppc_new - ppc_old) >= 0.1)          # value changed during a curtailment
-
-    events = state.get("events", [])
+    alerts = payload.pop("alerts", None) or []
+    shots = [a.pop("shot", None) for a in alerts]            # never stored in the json file
     ts = payload.get("timestamp") or now.isoformat(timespec="seconds")
-    if curt_start:
-        events.insert(0, {"time": ts, "level": "warning", "type": "curtailment_start",
-                          "text": f"Limitazione esterna attiva: {ppc_new:.1f}% (standard {std:.1f}%)"})
-    if ppc_changed:
-        events.insert(0, {"time": ts, "level": "warning", "type": "curtailment_change",
-                          "text": f"Limitazione esterna cambiata {ppc_old:.1f}% → {ppc_new:.1f}% (standard {std:.1f}%)"})
-    if curt_end:
-        events.insert(0, {"time": ts, "level": "ok", "type": "curtailment_end",
-                          "text": f"Limite tornato allo standard {ppc_new:.1f}% (era {ppc_old:.1f}%)"})
-    for p in new:
-        events.insert(0, {"time": ts, "level": p.get("level"), "type": p.get("status"),
-                          "text": f"{p.get('tx')} {p.get('inverter')}: {PL_STATUS_IT.get(p.get('status'), p.get('status'))} — {p.get('detail')}"})
-    for p in resolved:
-        events.insert(0, {"time": ts, "level": "ok", "type": "resolved",
-                          "text": f"{p.get('tx')} {p.get('inverter')}: risolto ({PL_STATUS_IT.get(p.get('status'), p.get('status'))})"})
-
-    crit_open = [p for p in cur_problems.values() if p.get("level") == "critical"]
-    last_rem = state.get("last_reminder")
-    remind = bool(crit_open) and not new and (
-        not last_rem or (now - datetime.fromisoformat(last_rem)).total_seconds() >= POWER_LIMIT_REMIND_S)
-
+    events = state.get("events", [])
+    for a in alerts:
+        events.insert(0, {"time": ts, "level": a.get("level"), "type": a.get("type"),
+                          "text": _plain(a.get("text", ""))})
+    payload["last_alerts"] = alerts
     state.update(latest=payload, received_at=now.isoformat(timespec="seconds"),
                  events=events[:POWER_LIMIT_MAX_EVENTS])
-    if new or remind:
-        state["last_reminder"] = now.isoformat(timespec="seconds")
-    elif not crit_open:
-        state.pop("last_reminder", None)
     try:
         tmp = POWER_LIMIT_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
@@ -390,46 +382,23 @@ def handle_power_limit(payload):
     except Exception as e:
         logging.error(f"[POWER LIMIT] Failed to save {POWER_LIMIT_FILE.name}: {e}")
 
-    ppc_txt = f"{ppc_new:.1f}%" if ppc_new is not None else "n/d"
-    logging.info(f"[POWER LIMIT] PPC {ppc_txt} · {payload.get('total_active_power_kw')} kW · "
-                 f"state {payload.get('state')} · new {len(new)} · resolved {len(resolved)}"
-                 + (" · CURTAILMENT START" if curt_start else "") + (" · CURTAILMENT END" if curt_end else "")
-                 + (" · CURTAILMENT CHANGED" if ppc_changed else ""))
-
-    # Telegram (main group)
-    lines = []
-    new_crit = [p for p in new if p.get("level") == "critical"]
-    new_warn = [p for p in new if p.get("level") != "critical"]
-    if new_crit:
-        lines.append("🚨 <b>LIMITAZIONE POTENZA — PROBLEMA</b>\n<b>Intervento immediato richiesto</b>\n")
-        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: "
-                  f"{_html(PL_STATUS_IT.get(p.get('status'), p.get('status')))}\n  {_html(p.get('detail'))}" for p in new_crit]
-    if new_warn:
-        lines.append("\n⚠️ <b>Avvisi</b>")
-        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: {_html(p.get('detail'))}" for p in new_warn]
-    if remind:
-        lines.append(f"⏰ <b>Promemoria — {len(crit_open)} problemi ancora aperti</b>")
-        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: {_html(p.get('detail'))}" for p in crit_open[:10]]
-    if curt_start:
-        lines.append(f"\n⚠️ <b>LIMITAZIONE ESTERNA ATTIVA</b>: <b>{ppc_new:.1f}%</b> (standard {std:.1f}%)\n"
-                     f"Comando PPC / gestore di rete — tutti gli inverter lo seguono, non è un guasto inverter")
-    if ppc_changed:
-        lines.append(f"\n⚠️ <b>Limitazione esterna cambiata</b>: {ppc_old:.1f}% → <b>{ppc_new:.1f}%</b> (standard {std:.1f}%)")
-    if curt_end:
-        lines.append(f"\n✅ <b>Limite tornato allo standard</b>: <b>{ppc_new:.1f}%</b> (era {ppc_old:.1f}%)")
-    if resolved:
-        lines.append("\n✅ <b>Risolti</b>")
-        lines += [f"• <code>{_html(p.get('tx'))} {_html(p.get('inverter'))}</code>: "
-                  f"{_html(PL_STATUS_IT.get(p.get('status'), p.get('status')))}" for p in resolved]
-    if lines:
-        lines.append(f"\nLimite PPC attuale: <b>{ppc_txt}</b> · Potenza {payload.get('total_active_power_kw', 0):.0f} kW"
-                     f" · {_html(ts.replace('T', ' '))}")
+    ref = payload.get("ppc_limit_pct")
+    ref_txt = f"{ref:.1f}%" if ref is not None else "n/d"
+    logging.info(f"[POWER LIMIT] ref {ref_txt} · {payload.get('total_active_power_kw')} kW · "
+                 f"state {payload.get('state')} · open {len(payload.get('problems') or [])} · alerts {len(alerts)}")
+    for a, shot in zip(alerts, shots):
+        footer = (f"\n\nLimite di riferimento <b>{ref_txt}</b> · Potenza impianto "
+                  f"{payload.get('total_active_power_kw', 0):.0f} kW · {_html(ts.replace('T', ' ')[:16])}")
+        if shot:
+            footer += f"\n📷 {_html(a.get('shot_id'))}"
+        msg = a.get("text", "") + footer
         try:
-            if _send_group_telegram("\n".join(lines).strip()):
-                logging.info(f"[POWER LIMIT] Telegram alert sent (new {len(new)}, resolved {len(resolved)}, "
-                             f"curtailment start {curt_start} end {curt_end} change {ppc_changed}, reminder {remind})")
+            sent = _send_group_photo(msg, shot, a.get("shot_name")) if shot else _send_group_telegram(msg)
+            if sent:
+                logging.info(f"[POWER LIMIT] Telegram {a.get('type')} sent ({', '.join(a.get('inverters') or []) or a.get('kind')})"
+                             + (" with screenshot" if shot else ""))
         except Exception as e:
-            logging.error(f"[POWER LIMIT] Telegram send failed: {e}")
+            logging.error(f"[POWER LIMIT] Telegram {a.get('type')} failed: {e}")
 
 
 # --- Main Initialization ---
