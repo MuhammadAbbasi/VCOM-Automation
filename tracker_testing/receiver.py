@@ -14,6 +14,8 @@ if str(ROOT_DIR) not in sys.path:
 BROKER_IP = "localhost"  # Change to the broker's IP if not running locally
 TOPIC_REQUEST = "telemetry/plant/sync/request"
 TOPIC_ACK = "telemetry/plant/sync/ack"
+TRACKER_TOTAL = 370          # trackers in the plant
+TRACKER_MIN_SHARE = 0.9      # below this share connected, the batch is incomplete
 TOPIC_HEARTBEAT = "telemetry/plant/heartbeat"
 TOPIC_POWER_LIMIT = "telemetry/plant/power_limit"   # Logger4000 Active Power Limit (PPC), every 5 min
 TOPIC_PLANT_LIVE = "telemetry/plant/live"           # Logger4000 AC power + string currents, every minute
@@ -214,12 +216,24 @@ def handle_sync_request(client, payload):
          json.dump(data, f, indent=4)
     logging.info(f"Raw data saved to {filename.name}")
 
-    # 3. Send Handshake Acknowledgment (ACK)
+    # 3. Completeness: a tracker counts as connected when SCADA gave it a real state.
+    #    Under 90 % of the plant, the ACK asks the publisher to verify the full data at its next run.
+    connected = sum(1 for r in unique_data if r.get("mode") and r.get("mode") != "No State")
+    complete = connected >= TRACKER_TOTAL * TRACKER_MIN_SHARE
+    if not complete:
+        logging.warning(f"Incomplete tracker data: {connected}/{TRACKER_TOTAL} connected "
+                        f"(< {TRACKER_MIN_SHARE:.0%}) — publisher asked to verify at its next run")
+
+    # 4. Send Handshake Acknowledgment (ACK)
     ack_payload = json.dumps({
         "status": "received",
         "site": site_id,
         "server_timestamp": datetime.now().isoformat(),
-        "duplicates_ignored": len(duplicates)
+        "duplicates_ignored": len(duplicates),
+        "connected": connected,
+        "expected": TRACKER_TOTAL,
+        "complete": complete,
+        "verify_next_run": not complete,
     })
     client.publish(TOPIC_ACK, ack_payload, qos=1)
     logging.info(f"ACK sent to {site_id}")
@@ -387,8 +401,11 @@ def handle_power_limit(payload):
     logging.info(f"[POWER LIMIT] ref {ref_txt} · {payload.get('total_active_power_kw')} kW · "
                  f"state {payload.get('state')} · open {len(payload.get('problems') or [])} · alerts {len(alerts)}")
     for a, shot in zip(alerts, shots):
-        footer = (f"\n\nLimite di riferimento <b>{ref_txt}</b> · Potenza impianto "
-                  f"{payload.get('total_active_power_kw', 0):.0f} kW · {_html(ts.replace('T', ' ')[:16])}")
+        if a.get("kind") == "iso_mismatch":          # insulation check: the limit line does not apply
+            footer = f"\n\nLogger4000 · {_html(ts.replace('T', ' ')[:16])}"
+        else:
+            footer = (f"\n\nLimite di riferimento <b>{ref_txt}</b> · Potenza impianto "
+                      f"{payload.get('total_active_power_kw', 0):.0f} kW · {_html(ts.replace('T', ' ')[:16])}")
         if shot:
             footer += f"\n📷 {_html(a.get('shot_id'))}"
         msg = a.get("text", "") + footer

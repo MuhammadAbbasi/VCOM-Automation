@@ -1422,6 +1422,7 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
     now_dt = datetime.fromisoformat(timestamp)
     TG_REFIRE_CRIT_SEC = 14400   # 4 hours
     TG_REFIRE_NONCRIT_SEC = 28800 # 8 hours
+    TG_REFIRE_ISO_SEC = 3600      # insulation fault: every hour until back above the threshold
 
     def should_send_tg(alarm: dict) -> bool:
         """Decide whether to push a Telegram message for this active alarm now."""
@@ -1433,6 +1434,8 @@ def _evaluate_alarms(date_str, settings, macro_health, inverter_health, plant_dr
 
         severity = alarm.get("severity", "yellow")
         threshold = TG_REFIRE_CRIT_SEC if severity == "red" else TG_REFIRE_NONCRIT_SEC
+        if alarm_id.startswith("ISO_"):
+            threshold = TG_REFIRE_ISO_SEC
 
         try:
             last_dt = datetime.fromisoformat(last_sent)
