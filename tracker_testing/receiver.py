@@ -376,6 +376,11 @@ def handle_power_limit(payload):
     except Exception as e:
         logging.warning(f"[POWER LIMIT] history not recorded: {e}")
     try:
+        from db import logger_fill            # VCOM gaps <- Logger4000 inverter AC power
+        logger_fill.fill_recent_async()
+    except Exception as e:
+        logging.warning(f"[LOGGER FILL] not started: {e}")
+    try:
         state = json.loads(POWER_LIMIT_FILE.read_text(encoding="utf-8")) if POWER_LIMIT_FILE.exists() else {}
     except Exception:
         state = {}
