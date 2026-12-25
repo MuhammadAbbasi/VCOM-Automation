@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="it">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Castellare Mammana PV Monitor | Dashboard SCADA V1</title>
+  <meta name="description" content="Dashboard SCADA V1 per l'impianto fotovoltaico Castellare Mammana (PCLM - Castellamare del Golfo, 7.296 MWp, 20 inverter, 4 trasformatori 4-6-6-4).">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css?v=dark_only_v3" />
+  <link rel="stylesheet" href="/static/mammana.css?v=4" />
+  <script src="/static/apexcharts.min.js" defer></script>
+  <script src="/static/lucide.min.js" defer></script>
+  <script src="/static/mammana.js?v=3" defer></script>
+</head>
+
+<body>
+
+  <header>
+    <div class="logo-box">
+      <h1>MAMMANA <span>SCADA</span></h1>
+      <div class="meta-row m-logo-meta">
+        ID: <span class="meta-val" id="m-plant-id">2171130</span> &bull; 20 Inv (4-6-6-4) &bull; 6 MW AC
+      </div>
+    </div>
+
+    <div class="header-status-hub">
+      <div class="status-item">
+        <span class="dot green" id="m-sys-dot"></span> <b id="m-sys-text">ONLINE</b>
+      </div>
+      <div class="status-item">
+        <span id="m-eval-badge" class="link-status-pill">STORICO</span>
+      </div>
+      <div class="status-item m-hub-sep">
+        DATA:
+        <select id="m-date-select" class="m-header-select" aria-label="Seleziona data"></select>
+      </div>
+      <div class="status-item m-hub-sep">
+        AGG.: <b id="m-last-update">--:--</b>
+      </div>
+    </div>
+
+    <div class="plant-meta-header m-meta-compact">
+      <div class="meta-row">Avvio: <b id="m-start-time">--:--</b></div>
+      <div class="meta-row">Picco: <b id="m-peak-time">--:--</b></div>
+    </div>
+
+    <div class="header-actions m-header-actions">
+      <button id="m-settings-btn" class="btn-rescan" aria-label="Apri impostazioni"><i data-lucide="settings" class="icon"></i> IMPOSTAZIONI</button>
+      <button id="m-sync-btn" class="btn-rescan" aria-label="Aggiorna dati VCOM"><i data-lucide="refresh-cw" class="icon"></i> AGGIORNA</button>
+      <a href="/plants" class="btn-rescan" style="text-decoration: none; display: inline-flex; align-items: center; gap: 0.35rem;" aria-label="Torna al portafoglio impianti"><i data-lucide="grid" class="icon"></i> PORTAFOGLIO</a>
+    </div>
+  </header>
+
+  <nav class="tab-nav" id="m-tab-nav">
+    <button class="tab-btn active" data-tab="tab-overview"><i data-lucide="bar-chart-2" class="icon"></i><span class="tab-btn-label"> Panoramica</span></button>
+    <button class="tab-btn" data-tab="tab-ac"><i data-lucide="settings-2" class="icon"></i><span class="tab-btn-label"> Potenza AC</span></button>
+    <button class="tab-btn" data-tab="tab-sensors"><i data-lucide="radio" class="icon"></i><span class="tab-btn-label"> Sensori</span></button>
+    <button class="tab-btn" data-tab="tab-analytics"><i data-lucide="trending-up" class="icon"></i><span class="tab-btn-label"> Analisi</span></button>
+  </nav>
+
+  <!-- ═══ TAB 1: PANORAMICA ═══ -->
+  <main id="tab-overview" class="tab-content active">
+    <section>
+      <h2>Stato Generale Impianto — Castellare Mammana</h2>
+      <div id="metrics-grid" class="m-metrics-grid">
+        <div class="card metric-card plant-status-card">
+          <div class="metric-value" id="m-val-online">--</div>
+          <div class="metric-label">Inverter Online</div>
+          <div class="status-breakdown">
+            <span class="breakdown-item"><span class="dot red"></span> <b id="m-val-tripped">0</b> Scattati</span>
+            <span class="breakdown-item"><span class="dot yellow"></span> <b id="m-val-comms">0</b> Com.</span>
+            <span class="breakdown-item"><span class="dot blue"></span> <b id="m-val-total">20</b> Totale</span>
+          </div>
+        </div>
+        <div class="card metric-card total-power">
+          <div class="metric-value" id="m-val-total-power">--</div>
+          <div class="metric-label">Potenza Totale Impianto</div>
+          <div class="m-metric-sub" id="m-val-peak-power">Picco: -- kW</div>
+        </div>
+        <div class="card metric-card daily-energy">
+          <div class="metric-value" id="m-val-daily-energy">--</div>
+          <div class="metric-label">Energia Prodotta</div>
+          <div class="m-metric-sub" id="m-val-daily-kwh">-- kWh cumulati</div>
+        </div>
+        <div class="card metric-card sensor-status">
+          <div class="metric-value" id="m-val-poa">--</div>
+          <div class="metric-label">Irraggiamento Impianto (POA)</div>
+          <div class="m-metric-sub" id="m-val-poa-peak">Picco: -- W/m²</div>
+        </div>
+        <div class="card metric-card grid-limit">
+          <div class="metric-value" id="m-val-grid-limit">100.0%</div>
+          <div class="metric-label">Limite Produzione Rete</div>
+          <div class="m-metric-sub" id="m-val-grid-sub">Standard 100.0%</div>
+        </div>
+        <div class="card metric-card action-card" style="background: var(--glass-glow)">
+          <button id="m-btn-trigger-extraction" class="m-trigger-btn">
+            <i data-lucide="zap" class="icon"></i> <span id="m-trigger-text">Aggiorna Dati</span>
+          </button>
+          <div class="metric-label">VCOM: <span id="m-extraction-status" class="status-pulse">PRONTO</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Stato Estrazione Dati (Solo Metriche Disponibili)</h2>
+      <div id="m-ingestion-grid" class="m-ingestion-grid"></div>
+    </section>
+
+    <div class="matrix-alerts-row">
+      <section class="matrix-col">
+        <div class="section-row with-border">
+          <h2>Matrice Salute Inverter
+            <span style="font-size:0.68rem;font-weight:400;color:var(--muted);margin-left:0.65rem;">
+              Trasformatori (34-PCLM-EG11): T1 (4, L1) &bull; T2 (6, L2) &bull; T3 (6, L1) &bull; T4 (4, L2) &bull; LED: AC | COM
+            </span>
+          </h2>
+          <div id="m-peer-summary" style="font-size: 0.78rem; color: var(--accent); font-weight: 600;"></div>
+        </div>
+        <div id="m-inverter-grid" class="m-tx-grid"></div>
+      </section>
+
+      <section class="alerts-col">
+        <div class="section-row" style="margin-bottom:0.75rem;">
+          <h2>Allarmi Critici</h2>
+          <div id="m-alert-filter-chips" class="filter-chip-group">
+            <button class="filter-chip active" data-filter="ALL">Tutti</button>
+            <button class="filter-chip" data-filter="red">Critici</button>
+            <button class="filter-chip" data-filter="yellow">Avvisi</button>
+          </div>
+        </div>
+        <div id="m-alerts-critical" class="alert-list compact"></div>
+      </section>
+    </div>
+
+    <section style="margin-top: 1.5rem;">
+      <div class="card chart-card" style="padding: 1.25rem;">
+        <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+          <h2 style="font-size: 1.1rem; font-weight: 600; display: flex; align-items: center; gap: 0.5rem; color: var(--text); margin: 0;">
+            <i data-lucide="grid" class="icon" style="color: var(--accent);"></i>
+            <span>Matrice Heatmap Potenza AC 24 Ore (20 Inverter)</span>
+          </h2>
+          <div style="font-size: 0.78rem; color: var(--muted);" id="m-heatmap-subtitle">Slot 15 min &bull; kW</div>
+        </div>
+        <div class="heatmap-wrapper" style="overflow-x: auto; position: relative;">
+          <div id="m-heatmap-grid" class="m-heatmap-grid"></div>
+        </div>
+        <div id="m-heatmap-legend" class="heatmap-legend" style="display:flex; align-items:center; justify-content:flex-end; gap:0.85rem; margin-top:0.85rem; padding-top:0.5rem; border-top:1px solid rgba(255,255,255,0.06); font-size:0.72rem; color:var(--muted);"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Diagnostica Attiva (Avvisi e Info)</h2>
+      <div id="m-alerts-others" class="alert-list compact horizontal-grid"></div>
+    </section>
+
+    <section>
+      <h2>Storico Allarmi</h2>
+      <div id="m-historical-container" class="alert-list compact horizontal-grid"></div>
+    </section>
+  </main>
+
+  <!-- ═══ TAB 2: POTENZA AC ═══ -->
+  <main id="tab-ac" class="tab-content">
+    <section>
+      <div class="card chart-card" style="padding: 1.25rem;">
+        <div class="section-row" style="margin-bottom: 1rem;">
+          <h2>Andamento Potenza AC per Trafo (T1 – T4)</h2>
+        </div>
+        <div id="m-chart-tx-ac" style="min-height: 320px;"></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="card chart-card" style="padding: 1.25rem;">
+        <div class="section-row" style="margin-bottom: 1rem;">
+          <h2>Confronto 20 Inverter (kW allo Snapshot)</h2>
+        </div>
+        <div id="m-chart-inv-bar" style="min-height: 300px;"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Tabella Dettaglio 20 Inverter</h2>
+      <div class="alarm-table-wrapper">
+        <table class="alarm-table m-data-table" id="m-ac-table">
+          <thead>
+            <tr>
+              <th data-sort="id">Inverter</th>
+              <th data-sort="ddg">DDG</th>
+              <th data-sort="tx">Trafo / Linea</th>
+              <th data-sort="serial">Seriale</th>
+              <th data-sort="strings">Str. / kWp</th>
+              <th data-sort="ac_v">Potenza AC (kW)</th>
+              <th data-sort="ac_ratio_pct">% Atteso (DC-norm)</th>
+              <th data-sort="peak_kw">Picco (kW)</th>
+              <th data-sort="daily_kwh">Energia (kWh)</th>
+              <th data-sort="status">Stato</th>
+            </tr>
+          </thead>
+          <tbody id="m-ac-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══ TAB 3: SENSORI ═══ -->
+  <main id="tab-sensors" class="tab-content">
+    <section>
+      <h2>Sensori Irraggiamento (6 Unità + POA)</h2>
+      <div id="m-sensors-grid" class="m-sensors-grid"></div>
+    </section>
+
+    <section>
+      <div class="card chart-card" style="padding: 1.25rem;">
+        <div class="section-row" style="margin-bottom: 1rem;">
+          <h2>Irraggiamento (POA) vs Potenza Totale Impianto</h2>
+        </div>
+        <div id="m-chart-poa-power" style="min-height: 350px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══ TAB 4: ANALISI ═══ -->
+  <main id="tab-analytics" class="tab-content">
+    <section>
+      <div class="card chart-card" style="padding: 1.25rem;">
+        <div class="section-row" style="margin-bottom: 1rem;">
+          <h2>Analisi Produzione Impianto</h2>
+          <div class="filter-chip-group" id="m-analytics-mode">
+            <button class="filter-chip active" data-mode="plant">Impianto vs POA</button>
+            <button class="filter-chip" data-mode="cabins">4 Trafo (T1–T4)</button>
+            <button class="filter-chip" data-mode="limit">Limite Rete (%)</button>
+          </div>
+        </div>
+        <div id="m-chart-analytics" style="min-height: 400px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══ INVERTER DETAIL MODAL ═══ -->
+  <div id="m-inv-modal" class="m-modal-overlay" style="display: none;">
+    <div class="m-modal-card">
+      <div class="m-modal-head">
+        <div>
+          <span class="m-inv-badge" id="m-modal-inv-id">TX1-01</span>
+          <h3 id="m-modal-inv-title">Dettaglio Inverter</h3>
+        </div>
+        <button class="m-modal-close" id="m-modal-close" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="m-modal-body">
+        <div id="m-modal-alerts"></div>
+        <div class="m-modal-kpis" id="m-modal-kpis"></div>
+        <div class="m-modal-chart-wrap">
+          <h4>Andamento Potenza AC Giornaliero (kW) &amp; POA (W/m²)</h4>
+          <div id="m-modal-chart" style="min-height: 270px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ SETTINGS & TELEGRAM MODAL ═══ -->
+  <div id="m-settings-modal" class="m-modal-overlay" style="display: none;">
+    <div class="m-modal-card" style="max-width: 640px;">
+      <div class="m-modal-head">
+        <div>
+          <h3>Impostazioni Allarmi &amp; Telegram (@Mammana_bot)</h3>
+          <div style="font-size:0.75rem; color:var(--muted);">Castellare Mammana &bull; VCOM 2171130</div>
+        </div>
+        <button class="m-modal-close" id="m-settings-close" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="m-modal-body">
+        <div class="m-form-section">
+          <h4>Soglie Potenza AC &amp; Irraggiamento</h4>
+          <div class="m-form-grid">
+            <label>Calo AC Critico (% sotto mediana)
+              <input type="number" id="ms-ac-drop" min="5" max="94" step="1" />
+            </label>
+            <label>Calo AC Avviso (% sotto mediana)
+              <input type="number" id="ms-ac-warn" min="5" max="90" step="1" />
+            </label>
+            <label>Passaggi Conferma AC Critico
+              <input type="number" id="ms-ac-passes" min="1" max="10" step="1" />
+            </label>
+            <label>POA Minimo Allarmi (W/m²)
+              <input type="number" id="ms-min-poa" min="5" max="500" step="5" />
+            </label>
+            <label>Limite Rete Standard (%)
+              <input type="number" id="ms-grid-std" min="10" max="100" step="0.5" />
+            </label>
+            <label>Cooldown Telegram (minuti)
+              <input type="number" id="ms-cooldown" min="5" max="1440" step="5" />
+            </label>
+          </div>
+        </div>
+
+        <div class="m-form-section">
+          <h4>Preferenze Notifiche</h4>
+          <div class="m-prefs-grid">
+            <div class="m-pref-row head"><span>Categoria</span><span>Dashboard</span><span>Telegram</span></div>
+            <div class="m-pref-row"><span>Blackout Impianto</span><input type="checkbox" id="mp-plant_outage-db" /><input type="checkbox" id="mp-plant_outage-tg" /></div>
+            <div class="m-pref-row"><span>Linea MT / Trafo Offline (L1/L2, T1–T4)</span><input type="checkbox" id="mp-cabin_offline-db" /><input type="checkbox" id="mp-cabin_offline-tg" /></div>
+            <div class="m-pref-row"><span>Inverter Scattato (&lt;5%)</span><input type="checkbox" id="mp-inverter_trip-db" /><input type="checkbox" id="mp-inverter_trip-tg" /></div>
+            <div class="m-pref-row"><span>Calo Potenza AC</span><input type="checkbox" id="mp-ac_drop-db" /><input type="checkbox" id="mp-ac_drop-tg" /></div>
+            <div class="m-pref-row"><span>Comunicazione Persa</span><input type="checkbox" id="mp-comm_lost-db" /><input type="checkbox" id="mp-comm_lost-tg" /></div>
+            <div class="m-pref-row"><span>Limitazione da Rete</span><input type="checkbox" id="mp-grid_limit_change-db" /><input type="checkbox" id="mp-grid_limit_change-tg" /></div>
+            <div class="m-pref-row"><span>Ripristini Critici</span><span style="color:var(--muted);font-size:0.75rem;">—</span><input type="checkbox" id="mp-recovery-tg" /></div>
+          </div>
+        </div>
+
+        <div class="m-form-section">
+          <h4>Collegamento Telegram (@Mammana_bot)</h4>
+          <div class="m-form-grid" style="grid-template-columns: 1fr 1fr;">
+            <label style="grid-column: span 2;">
+              <span style="display:flex;align-items:center;gap:0.5rem;">
+                <input type="checkbox" id="ms-tg-enabled" /> Abilita notifiche Telegram (@Mammana_bot)
+              </span>
+            </label>
+            <label style="grid-column: span 2;">Chat ID / Group ID
+              <input type="text" id="ms-tg-chat-id" placeholder="Es. -1001234567890 oppure usa /bind@Mammana_bot nel gruppo" />
+            </label>
+          </div>
+          <div style="font-size:0.74rem; color:var(--muted); margin-top:0.5rem;">
+            Per collegare un gruppo Telegram senza conflitti di polling, aggiungi <b>@Mammana_bot</b> al gruppo e scrivi <code>/bind@Mammana_bot</code>.
+          </div>
+          <div class="m-tg-actions">
+            <button type="button" class="btn-rescan" id="ms-tg-test">Invia Test Telegram</button>
+          </div>
+          <div id="ms-tg-feedback" class="m-feedback"></div>
+        </div>
+
+        <div class="m-modal-footer">
+          <span id="ms-save-status" class="m-feedback"></span>
+          <button type="button" class="btn-rescan" id="ms-save-btn" style="background: rgba(16,185,129,0.2); border-color: rgba(16,185,129,0.5); color: #6ee7b7;">Salva Impostazioni</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Single Custom Dark Hover Tooltip (no native browser titles) -->
+  <div id="m-hover-tooltip" class="m-hover-tooltip" style="display:none;"></div>
+
+  <footer class="site-reference-footer" style="margin-top: 3rem; padding: 1.5rem 2rem 2rem;">
+    <div style="max-width: 1550px; margin: 0 auto; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1rem; font-size: 0.78rem; color: var(--muted);">
+      <div><b style="color:var(--text);">Castellare Mammana</b> (PCLM - Castellamare del Golfo) &bull; Schema: 34-PCLM-EG11 Rev 03 &bull; Codice: 99F65 &bull; Esercizio: 04/11/2026</div>
+      <div>7.295,96 kWp DC (367 str) &bull; Limite CEI 0-16: 6.000 kW AC &bull; L1: T1 (4) + T3 (6) &bull; L2: T2 (6) + T4 (4)</div>
+    </div>
+  </footer>
+</body>
+
+</html>

@@ -364,15 +364,15 @@
     <div class="summary-grid">
       <div class="summary-card">
         <div class="summary-label">Active Monitored Contracts</div>
-        <div class="summary-val">1 Plant</div>
+        <div class="summary-val">2 Plants</div>
       </div>
       <div class="summary-card">
         <div class="summary-label">Total Managed Capacity</div>
-        <div class="summary-val">12.625 MWp</div>
+        <div class="summary-val">19.92 MWp</div>
       </div>
       <div class="summary-card">
         <div class="summary-label">Inverter Fleet Health</div>
-        <div class="summary-val">36/36 <span style="font-size:1rem;color:var(--accent-green-bright);">Online</span></div>
+        <div class="summary-val" id="portfolio-fleet-val">56 <span style="font-size:1rem;color:var(--accent-green-bright);">Total</span></div>
       </div>
       <div class="summary-card">
         <div class="summary-label">Contract Status</div>
@@ -423,6 +423,46 @@
         </a>
       </div>
 
+      <!-- Monitored Plant 2: Castellare Mammana -->
+      <div class="plant-card">
+        <div class="card-top">
+          <div>
+            <div class="plant-title">Castellare Mammana PV Plant</div>
+            <div class="plant-loc">
+              <i data-lucide="map-pin" style="width:14px;height:14px;"></i> Castellammare del Golfo, Sicily
+            </div>
+          </div>
+          <div class="status-badge">VCOM Live</div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-cell">
+            <div class="metric-cell-lbl">Capacity</div>
+            <div class="metric-cell-val">7.296 MWp</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-cell-lbl">Inverters (4-6-6-4)</div>
+            <div class="metric-cell-val" id="m-inv-status-val">20 Active</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-cell-lbl">Active Power</div>
+            <div class="metric-cell-val" id="m-power-val" style="color:var(--accent-green-bright);">Loading...</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-cell-lbl">Daily Yield</div>
+            <div class="metric-cell-val" id="m-yield-val">Loading...</div>
+          </div>
+        </div>
+
+        <div style="font-size:0.85rem; color:var(--text-muted); margin-bottom:1.5rem;">
+          <i data-lucide="shield-check" style="width:14px;height:14px;vertical-align:middle;color:var(--accent-green-bright);"></i> T1–T4 (L1/L2) &bull; CEI 0-16 6 MW &bull; VCOM 2171130 &bull; @Mammana_bot
+        </div>
+
+        <a href="https://mammana.monitoraggioget.it" id="btn-launch-mammana" class="btn-dashboard">
+          <i data-lucide="layout-dashboard"></i> Launch Mammana SCADA V1
+        </a>
+      </div>
+
       <!-- Add New Monitored Contract Card -->
       <div class="card-add" onclick="alert('Contact GET Operations at contact@monitoraggioget.it to add a new Photovoltaic O&M contract.');">
         <div class="add-icon">
@@ -439,16 +479,20 @@
     lucide.createIcons();
 
     // Dynamically set control room destination for local vs public access
+    const isLocalHost = (h) => h === "localhost" || h === "127.0.0.1" || h.startsWith("192.168.");
+    const h = window.location.hostname;
     const btnLaunch = document.getElementById("btn-launch-scada");
-    if (btnLaunch) {
-      const h = window.location.hostname;
-      if (h === "localhost" || h === "127.0.0.1" || h.startsWith("192.168.")) {
-        btnLaunch.href = "/dashboard";
-      }
+    if (btnLaunch && isLocalHost(h)) {
+      btnLaunch.href = "/dashboard";
+    }
+    const btnMammana = document.getElementById("btn-launch-mammana");
+    if (btnMammana && isLocalHost(h)) {
+      btnMammana.href = "/mammana";
     }
 
     // Fetch live summary metrics from API
     async function loadPlantSummary() {
+      let mazaraOn = 0, mazaraTot = 36, mammanaOn = 0, mammanaTot = 20;
       try {
         const res = await fetch("/api/plants/summary");
         if (res.ok) {
@@ -472,12 +516,40 @@
           }
 
           if (data.inverters_online !== undefined) {
-            document.getElementById("inv-status-val").textContent = `${data.inverters_online}/${data.total_inverters || 36} Active`;
+            mazaraOn = data.inverters_online;
+            mazaraTot = data.total_inverters || 36;
+            document.getElementById("inv-status-val").textContent = `${mazaraOn}/${mazaraTot} Active`;
           }
         }
       } catch (err) {
         document.getElementById("power-val").textContent = "Live";
         document.getElementById("yield-val").textContent = "Live";
+      }
+
+      try {
+        const res2 = await fetch("/api/mammana/summary");
+        if (res2.ok) {
+          const d = await res2.json();
+          const kw = d.active_power ?? 0;
+          document.getElementById("m-power-val").textContent = kw >= 1000
+            ? `${(kw / 1000).toFixed(2)} MW`
+            : `${kw.toFixed(1)} kW`;
+          const kwh = d.daily_energy ?? 0;
+          document.getElementById("m-yield-val").textContent = kwh >= 1000
+            ? `${(kwh / 1000).toFixed(1)} MWh`
+            : `${kwh.toFixed(0)} kWh`;
+          mammanaOn = d.inverters_online ?? 0;
+          mammanaTot = d.total_inverters || 20;
+          document.getElementById("m-inv-status-val").textContent = `${mammanaOn}/${mammanaTot} Active`;
+        }
+      } catch (err) {
+        document.getElementById("m-power-val").textContent = "—";
+        document.getElementById("m-yield-val").textContent = "—";
+      }
+
+      const fleetEl = document.getElementById("portfolio-fleet-val");
+      if (fleetEl && (mazaraOn > 0 || mammanaOn > 0)) {
+        fleetEl.innerHTML = `${mazaraOn + mammanaOn}/${mazaraTot + mammanaTot} <span style="font-size:1rem;color:var(--accent-green-bright);">Online</span>`;
       }
     }
 

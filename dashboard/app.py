@@ -57,6 +57,12 @@ try:
 except ImportError:
     power_limit_router = None
 
+# Import Castellare Mammana routes (VCOM 2171130)
+try:
+    from dashboard.mammana_routes import router as mammana_router
+except ImportError:
+    mammana_router = None
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -178,6 +184,10 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 # Include plant map routes
 if plant_map_router:
     app.include_router(plant_map_router)
+
+# Include Castellare Mammana routes
+if mammana_router:
+    app.include_router(mammana_router)
 if power_limit_router:
     app.include_router(power_limit_router)
 
@@ -194,6 +204,9 @@ async def add_security_headers(request, call_next):
             "/static/v2.html",
             "/static/v2.css",
             "/static/v2.js",
+            "/static/mammana.html",
+            "/static/mammana.css",
+            "/static/mammana.js",
             "/static/plant_map_surveyed.js",
             "/static/plant_map_surveyed.css",
             "/static/apexcharts.min.js"
@@ -368,6 +381,10 @@ async def landing_page(request: Request):
         if not is_authenticated(request):
             return RedirectResponse(url="https://monitoraggioget.it/login", status_code=307)
         return FileResponse(str(STATIC_DIR / "index.html"))
+    if host.startswith("mammana."):
+        if not is_authenticated(request):
+            return RedirectResponse(url="https://monitoraggioget.it/login", status_code=307)
+        return FileResponse(str(STATIC_DIR / "mammana.html"))
     return FileResponse(str(STATIC_DIR / "get_landing.html"))
 
 @app.get("/login")
