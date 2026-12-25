@@ -31,6 +31,7 @@ logger = logging.getLogger("DashboardDoctor")
 # ---------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent
 DB_PATH = ROOT / "db" / "scada_data.db"
+MAMMANA_DB_PATH = ROOT / "db" / "mammana_data.db"
 LOGS_DB_PATH = ROOT / "db" / "scada_logs.db"
 DB_BACKUP_DIR = ROOT / "db" / "backups"
 DB_BACKUP_STATE = ROOT / "db" / "last_db_backup.json"
@@ -533,21 +534,65 @@ def check_process_health() -> dict:
         "RECEIVER": "receiver.py",
         "WATCHDOG": "processor_watchdog_final.py",
         "EXTRACTION": "vcom_monitor.py",
+        "MAMMANA_EXTRACTION": "mammana/extractor.py",
+        "MAMMANA_TELEGRAM": "mammana/telegram_bot.py",
     }
     cmdlines = _get_running_cmdlines()
     if not cmdlines:
         results["info"].append("ℹ️ Process check unavailable (no cmdline data)")
         return results
 
-    combined = "\n".join(cmdlines)
+    combined = "\n".join(cmdlines).replace("\\", "/").lower()
     for name, script in targets.items():
-        if script in combined:
+        if script.lower() in combined:
             results["info"].append(f"✅ {name}: running ({script})")
         else:
             results["issues"].append(f"❌ {name}: not detected ({script})")
             results["dead"].append(name)
             if results["status"] == "HEALTHY":
                 results["status"] = "WARNING"
+
+    return results
+
+
+def check_mammana_health() -> dict:
+    """Check Castellare Mammana DB freshness (db/mammana_data.db, stale threshold 45 min)."""
+    results = {"status": "HEALTHY", "issues": [], "info": []}
+    if not MAMMANA_DB_PATH.exists():
+        results["status"] = "WARNING"
+        results["issues"].append("⚠️ Mammana DB missing (db/mammana_data.db)")
+        return results
+
+    try:
+        conn = sqlite3.connect(str(MAMMANA_DB_PATH), timeout=10)
+        ts_candidates = []
+        for tbl in ("extraction_status", "snapshots"):
+            if _table_exists(conn, tbl):
+                row = conn.execute(f"SELECT MAX(updated_at) FROM {tbl}").fetchone()
+                if row and row[0]:
+                    ts_candidates.append(str(row[0]))
+        conn.close()
+
+        if not ts_candidates:
+            results["status"] = "WARNING"
+            results["issues"].append("⚠️ Mammana DB has no sync timestamps")
+            return results
+
+        latest_ts = max(ts_candidates)
+        dt = datetime.fromisoformat(latest_ts)
+        age_min = max(0.0, (datetime.now() - dt).total_seconds() / 60.0)
+        if age_min > 45.0:
+            results["status"] = "WARNING"
+            results["issues"].append(
+                f"⚠️ Mammana Stale: last sync {int(age_min)} min ago ({latest_ts})"
+            )
+        else:
+            results["info"].append(
+                f"✅ Mammana Sync OK: {int(age_min)} min ago ({latest_ts})"
+            )
+    except Exception as e:
+        results["status"] = "WARNING"
+        results["issues"].append(f"⚠️ Mammana DB check failed: {e}")
 
     return results
 
@@ -889,6 +934,7 @@ def run_doctor():
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     db_report = check_db_health()
+    mammana_report = check_mammana_health()
     conn_report = check_connections()
     proc_report = check_process_health()
     log_report = check_logs_health()
@@ -897,7 +943,7 @@ def run_doctor():
     analytics = build_daily_analytics()
 
     all_statuses = [
-        db_report["status"], conn_report["status"],
+        db_report["status"], mammana_report["status"], conn_report["status"],
         proc_report["status"], log_report["status"], ui_report["status"]
     ]
     if "CRITICAL" in all_statuses:
@@ -908,13 +954,13 @@ def run_doctor():
         overall_status = "HEALTHY"
 
     all_issues = (
-        db_report["issues"] + conn_report["issues"]
+        db_report["issues"] + mammana_report["issues"] + conn_report["issues"]
         + proc_report["issues"] + log_report["issues"] + ui_report["issues"]
     )
     for issue in all_issues:
         logger.warning(f"[ISSUE] {issue}")
 
-    all_info = db_report["info"] + conn_report["info"] + proc_report["info"] + log_report["info"] + ui_report["info"]
+    all_info = db_report["info"] + mammana_report["info"] + conn_report["info"] + proc_report["info"] + log_report["info"] + ui_report["info"]
 
     # Self-heal if warranted
     heal_actions = []
@@ -976,7 +1022,7 @@ def run_doctor():
         lines += ["", "✅ All systems nominal."]
 
     # Show key info items
-    all_info = db_report["info"] + conn_report["info"] + proc_report["info"] + ui_report["info"]
+    all_info = db_report["info"] + mammana_report["info"] + conn_report["info"] + proc_report["info"] + ui_report["info"]
     if all_info:
         lines += ["", "<b>System Info:</b>"]
         for info in all_info[:6]:  # Cap to avoid huge messages

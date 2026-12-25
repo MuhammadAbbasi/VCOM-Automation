@@ -193,7 +193,9 @@ def kill_previous_scada_processes() -> None:
         "broker.py",
         "receiver.py",
         "odoo_ticket_engine.py",
-        "vcom_string_monitor.py"
+        "vcom_string_monitor.py",
+        "plants/mammana/extractor.py",
+        "plants/mammana/telegram_bot.py"
     ]
     print("[ORCHESTRATOR] Cleaning up previous SCADA processes...", flush=True)
     for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
@@ -316,6 +318,18 @@ SERVICES = [
     {
         "name": "STRINGS",
         "cmd": [sys.executable, "-u", str(ROOT / "vcom_string_monitor.py")],
+        "new_console": False,
+        "optional": True,
+    },
+    {
+        "name": "MAMMANA_EXTRACTION",
+        "cmd": [sys.executable, "-u", str(ROOT / "plants" / "mammana" / "extractor.py")],
+        "new_console": False,
+        "optional": True,
+    },
+    {
+        "name": "MAMMANA_TELEGRAM",
+        "cmd": [sys.executable, "-u", str(ROOT / "plants" / "mammana" / "telegram_bot.py")],
         "new_console": False,
         "optional": True,
     },
