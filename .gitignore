@@ -252,3 +252,6 @@ test_download_string_dc.py
 db/power_limit.json
 db/power_limit.tmp
 db/plant_live.json
+
+# Dashboard session signing key
+.session_secret

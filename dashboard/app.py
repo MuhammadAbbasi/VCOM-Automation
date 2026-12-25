@@ -28,6 +28,9 @@ import asyncio
 import logging
 import secrets
 import base64
+import hashlib
+import hmac
+import time
 
 
 
@@ -83,15 +86,51 @@ except Exception:
     pass
 
 
+SESSION_TTL = 86400
+_SESSION_SECRET_PATH = ROOT / ".session_secret"
+
+
+def _session_secret() -> bytes:
+    """Random per-install signing key, created on first use (gitignored)."""
+    try:
+        return _SESSION_SECRET_PATH.read_bytes()
+    except FileNotFoundError:
+        key = secrets.token_bytes(32)
+        _SESSION_SECRET_PATH.write_bytes(key)
+        return key
+
+
+def make_session_token() -> str:
+    exp = str(int(time.time()) + SESSION_TTL)
+    sig = hmac.new(_session_secret(), exp.encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def is_valid_session(token) -> bool:
+    try:
+        exp, sig = str(token or "").split(".", 1)
+        good = hmac.new(_session_secret(), exp.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, good) and int(exp) > time.time()
+    except Exception:
+        return False
+
+
+def is_local_client(conn) -> bool:
+    """True only for direct loopback/LAN connections. Anything that came through
+    the Cloudflare tunnel or another proxy is never local, whatever Host it claims."""
+    h = conn.headers
+    if h.get("cf-ray") or h.get("cf-connecting-ip") or h.get("x-forwarded-for") or h.get("x-forwarded-host"):
+        return False
+    ip = conn.client.host if conn.client else ""
+    return ip in ("127.0.0.1", "::1") or ip.startswith("192.168.")
+
+
 def is_authenticated(request: Request) -> bool:
     """Check if request is authenticated via local network bypass, session cookie, or Basic Auth."""
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(":")[0].lower()
-    client_ip = request.client.host if request.client else ""
-    if host in ("localhost", "127.0.0.1", "192.168.10.40") or client_ip in ("127.0.0.1", "::1", "192.168.10.40"):
+    if is_local_client(request):
         return True
 
-    session = request.cookies.get("get_session") or request.cookies.get("session")
-    if session == "authenticated":
+    if is_valid_session(request.cookies.get("get_session") or request.cookies.get("session")):
         return True
 
     auth_header = request.headers.get("Authorization")
@@ -169,6 +208,9 @@ async def add_security_headers(request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if "text/html" in (response.headers.get("content-type") or "").lower():
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 # WebSocket Manager
@@ -350,8 +392,8 @@ async def process_login(request: Request, data: dict):
 
         response.set_cookie(
             key="get_session", 
-            value="authenticated", 
-            max_age=86400, 
+            value=make_session_token(), 
+            max_age=SESSION_TTL, 
             httponly=True, 
             samesite="lax",
             secure=is_https,
@@ -453,11 +495,7 @@ def fetch_ws_initial_data(today, link_status_path):
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     session = websocket.cookies.get("get_session") or websocket.cookies.get("session")
-    forwarded_host = websocket.headers.get("x-forwarded-host", "")
-    host = (forwarded_host or websocket.headers.get("host", "")).split(":")[0].lower()
-    is_allowed = host in ("localhost", "127.0.0.1", "192.168.10.40") or "monitoraggioget.it" in host
-
-    if session != "authenticated" and not is_allowed:
+    if not (is_local_client(websocket) or is_valid_session(session)):
         await websocket.close(code=1008)
         return
     await manager.connect(websocket)
