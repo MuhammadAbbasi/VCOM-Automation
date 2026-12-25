@@ -1,0 +1,99 @@
+{
+  "plant_id": "mammana",
+  "name": "Castellare Mammana",
+  "vcom_name": "PCLM - Castellamare del Golfo",
+  "vcom_system_id": "2171130",
+  "vcom_code": "99F65",
+  "schema_doc": "34-PCLM-EG11 Rev 03 (As-Built 14/12/2026)",
+  "system_url": "https://vcom.meteocontrol.com/vcom/evaluation/index/index/systemId/2171130",
+  "subdomain": "mammana.monitoraggioget.it",
+  "location": "Castellammare del Golfo (TP), Sicily",
+  "capacity_kwp": 7295.96,
+  "cei_ac_limit_kw": 6000.0,
+  "inverter_model": "Huawei SUN2000-330KTL-H1",
+  "inverter_rated_kw": 300.0,
+  "inverter_hw_rated_kw": 330.0,
+  "total_inverters": 20,
+  "total_strings": 367,
+  "modules": "10,276 × EGING EG-710NT66",
+  "commissioning_date": "2026-11-04",
+  "mv_lines": {
+    "L1": ["T1", "T3"],
+    "L2": ["T2", "T4"]
+  },
+  "transformers": [
+    {
+      "id": "T1",
+      "name": "Trafo 1",
+      "mv_line": "L1",
+      "count": 4,
+      "strings_total": 73,
+      "dc_kwp": 1451.24,
+      "cei_ac_kw": 1200.0,
+      "rated_kw": 1200.0,
+      "inverters": [
+        { "id": "1.1", "ddg": "DDG1", "vcom_id": "Id22260313", "serial": "ES2580008346", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 },
+        { "id": "1.2", "ddg": "DDG2", "vcom_id": "Id22260311", "serial": "ES2580008301", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "1.3", "ddg": "DDG3", "vcom_id": "Id22260312", "serial": "ES2580008308", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "1.4", "ddg": "DDG4", "vcom_id": "Id22260314", "serial": "ES2580008352", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 }
+      ]
+    },
+    {
+      "id": "T2",
+      "name": "Trafo 2",
+      "mv_line": "L2",
+      "count": 6,
+      "strings_total": 110,
+      "dc_kwp": 2186.80,
+      "cei_ac_kw": 1800.0,
+      "rated_kw": 1800.0,
+      "inverters": [
+        { "id": "2.1", "ddg": "DDG5", "vcom_id": "Id22260336", "serial": "ES2580009169", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "2.2", "ddg": "DDG6", "vcom_id": "Id22260333", "serial": "ES2580008353", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "2.3", "ddg": "DDG7", "vcom_id": "Id22260331", "serial": "ES2570089936", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "2.4", "ddg": "DDG8", "vcom_id": "Id22260334", "serial": "ES2580009147", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 },
+        { "id": "2.5", "ddg": "DDG9", "vcom_id": "Id22260332", "serial": "ES2580008299", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "2.6", "ddg": "DDG10", "vcom_id": "Id22260335", "serial": "ES2580009160", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 }
+      ]
+    },
+    {
+      "id": "T3",
+      "name": "Trafo 3",
+      "mv_line": "L1",
+      "count": 6,
+      "strings_total": 111,
+      "dc_kwp": 2206.68,
+      "cei_ac_kw": 1800.0,
+      "rated_kw": 1800.0,
+      "inverters": [
+        { "id": "3.1", "ddg": "DDG11", "vcom_id": "Id22260352", "serial": "ES2580007680", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "3.2", "ddg": "DDG12", "vcom_id": "Id22260351", "serial": "ES2570089935", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 },
+        { "id": "3.3", "ddg": "DDG13", "vcom_id": "Id22260356", "serial": "ES2580009171", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 },
+        { "id": "3.4", "ddg": "DDG14", "vcom_id": "Id22260353", "serial": "ES2580008303", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "3.5", "ddg": "DDG15", "vcom_id": "Id22260355", "serial": "ES2580009145", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 },
+        { "id": "3.6", "ddg": "DDG16", "vcom_id": "Id22260354", "serial": "ES2580008304", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 }
+      ]
+    },
+    {
+      "id": "T4",
+      "name": "Trafo 4",
+      "mv_line": "L2",
+      "count": 4,
+      "strings_total": 73,
+      "dc_kwp": 1451.24,
+      "cei_ac_kw": 1200.0,
+      "rated_kw": 1200.0,
+      "inverters": [
+        { "id": "4.1", "ddg": "DDG17", "vcom_id": "Id22260371", "serial": "ES2580008312", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "4.2", "ddg": "DDG18", "vcom_id": "Id22260374", "serial": "ES2580008347", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "4.3", "ddg": "DDG19", "vcom_id": "Id22260372", "serial": "ES2580008335", "strings": 18, "modules": 504, "dc_kwp": 357.84, "cei_ac_kw": 300.0 },
+        { "id": "4.4", "ddg": "DDG20", "vcom_id": "Id22260373", "serial": "ES2580008341", "strings": 19, "modules": 532, "dc_kwp": 377.72, "cei_ac_kw": 300.0 }
+      ]
+    }
+  ],
+  "metrics": [
+    "Potenza AC",
+    "Potenza attiva",
+    "Irraggiamento"
+  ]
+}

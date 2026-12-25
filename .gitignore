@@ -253,5 +253,12 @@ db/power_limit.json
 db/power_limit.tmp
 db/plant_live.json
 
+# Multi-plant secrets & runtime state
+plants/*/settings.json
+!plants/*/config.json
+playwright_profile_mammana/
+db/mammana_bot_state.json
+.mammana_extraction_busy
+
 # Dashboard session signing key
 .session_secret
